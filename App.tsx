@@ -6,14 +6,15 @@ import {
   PropertyData,
   TerminologyItem,
   SavedListing,
-  HashtagSet
+  HashtagSet,
+  SuitableAudience
 } from './types';
 import {
   INITIAL_PROPERTY_DATA,
   DEFAULT_TERMINOLOGY,
   DEFAULT_HASHTAGS
 } from './constants';
-import { generateListingText, extractPropertyData, rewriteListingText, translateListingText, generateHooks, suggestHashtags, TranslateLang } from './services/geminiService';
+import { generateListingText, extractPropertyData, rewriteListingText, translateListingText, generateHooks, TranslateLang } from './services/geminiService';
 import {
   Building2,
   Sparkles,
@@ -36,8 +37,6 @@ import {
   SlidersHorizontal,
   Users,
   Lightbulb,
-  Hash,
-  ShieldCheck,
   CheckCircle,
   AlertTriangle,
   ImagePlus
@@ -56,6 +55,7 @@ const LS_KEYS = {
   terminology: 're_terminology',
   hashtags: 're_hashtags',
   saved: 're_saved_listings',
+  suitableAudiences: 're_suitable_audiences',
 };
 const loadLS = <T,>(key: string, fallback: T): T => {
   try {
@@ -66,6 +66,12 @@ const loadLS = <T,>(key: string, fallback: T): T => {
   }
 };
 
+const withTimeout = <T,>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> =>
+  Promise.race([
+    promise,
+    new Promise<T>((_, reject) => window.setTimeout(() => reject(new Error(message)), timeoutMs)),
+  ]);
+
 // 多版本生成：每版的差異化方向
 const VARIATION_HINTS = [
   "Lead with lifestyle, mood and atmosphere; warm and emotive tone.",
@@ -73,33 +79,36 @@ const VARIATION_HINTS = [
   "Lead with the neighbourhood and location appeal; friendly, local insider tone.",
 ];
 
-// 分段重寫：只改文案的某一段，其餘保持不變
-const SECTION_PRESETS = [
-  { label: "✍️ 只改開頭", prompt: "只重寫開頭的標題與開場敘述，讓它更吸引人，其餘所有內容（價格、設備、聯絡方式、hashtag）原封不動，輸出繁體中文。" },
-  { label: "🛠 只改設備說明", prompt: "只重寫設備／房屋亮點那一段，讓描述更生動具體，其餘所有內容原封不動，輸出繁體中文。" },
-  { label: "🏘 只改結尾", prompt: "只重寫結尾的街區生活／推薦段落，讓它更溫暖有感，其餘所有內容原封不動，輸出繁體中文。" },
+const SUITABLE_AUDIENCE_OPTIONS: SuitableAudience[] = ['海外審查', '社會人', '留學生', '打工度假'];
+
+const QUICK_REWRITE_ACTIONS = [
+  {
+    label: '再精簡一點',
+    description: '刪除重複形容與次要內容',
+    instruction: '把全文再精簡一些。刪除重複形容、空泛介紹與次要設備，只保留價格、交通、格局面積、日期、6至10項關鍵設備、適合族群及完整聯絡尾段。維持原本版型，輸出繁體中文。',
+    maxBodyChars: 520,
+  },
+  {
+    label: '更自然好讀',
+    description: '修掉官腔和明顯 AI 味',
+    instruction: '將可修改的敘述改成自然、直接的台灣繁體中文，刪除官腔、重複轉折與空泛讚美。不要改變版型、物件事實、適合族群及聯絡尾段。',
+  },
+  {
+    label: '更有吸引力',
+    description: '重排已確認的主要賣點',
+    instruction: '只使用原文已有事實，加強標題後的閱讀節奏與賣點順序，先呈現最有決策價值的交通、價格或設備。不可製造稀缺感、保證或新增物件資訊。',
+  },
+  {
+    label: '專業穩重',
+    description: '降低推銷感與多餘 emoji',
+    instruction: '改成清楚、專業、穩重的台灣繁體中文。降低推銷語氣、驚嘆號與非必要 emoji，但保留版型中的功能性圖示、所有事實、適合族群及聯絡尾段。',
+  },
 ];
 
-// 客群一鍵切換：調整文案訴求重點，不動格式
-const AUDIENCE_PRESETS = [
-  { id: 'student', label: '🎒 留學生', focus: '從現有資料中優先呈現交通、生活便利與海外入住相關資訊' },
-  { id: 'investor', label: '📈 投資客', focus: '從現有資料中優先呈現價格、地段與可量化的投資資訊' },
-  { id: 'family', label: '👨‍👩‍👧 家庭客', focus: '從現有資料中優先呈現空間、環境與家庭生活機能' },
-  { id: 'worker', label: '💼 上班族', focus: '從現有資料中優先呈現通勤效率與日常生活便利性' },
-];
-
-const STYLE_PRESETS = [
-  { label: '自然平衡', values: { friendliness: 50, length: 50, energy: 50 } },
-  { label: '親切精簡', values: { friendliness: 20, length: 15, energy: 55 } },
-  { label: '專業穩重', values: { friendliness: 82, length: 65, energy: 25 } },
-  { label: '熱情吸睛', values: { friendliness: 32, length: 45, energy: 88 } },
-];
-
-// 語感旋鈕：三軸滑桿，0-100，50為中性不調整
-const TONE_AXES: { key: 'friendliness' | 'length' | 'energy'; left: string; right: string }[] = [
-  { key: 'friendliness', left: '親切', right: '專業' },
-  { key: 'length', left: '簡短', right: '詳盡' },
-  { key: 'energy', left: '平實', right: '熱情' },
+const SECTION_REWRITE_ACTIONS = [
+  { label: '修改開場', description: '只調整開場敘述', instruction: '只修改標題之後、物件資料之前的開場敘述，使其簡短自然；若原文沒有開場敘述就不要新增。其他區塊逐字保留。' },
+  { label: '整理重點設備', description: '保留 6–10 項實用設備', instruction: '只整理「重點設備／房屋亮點」區塊。從原文已有設備中保留6至10項最實用的條件，優先電梯、宅配箱、免費網路、腳踏車停車場、敷地內垃圾場、門禁自動鎖、螢幕對講機、獨立洗臉台、浴室乾燥及室內洗衣機位；不要新增設備。其他區塊逐字保留。' },
+  { label: '修改結尾', description: '只調整物件推薦文字', instruction: '只修改物件推薦或生活情境的結尾敘述，保持簡短自然。個人介紹、適合族群、聯絡方式、Facebook提醒及Hashtag必須逐字保留。' },
 ];
 
 interface PrePublishIssue {
@@ -129,8 +138,10 @@ const inferListingMode = (data: PropertyData, currentMode: ListingMode): Listing
 };
 
 // 發文前校對：本機純文字檢查，不呼叫 AI（markdown 符號 / emoji 密度 / 文中找不到來源的數字）
-const runPrePublishCheck = (text: string, data: PropertyData, mode: ListingMode): PrePublishIssue[] => {
+const runPrePublishCheck = (text: string, data: PropertyData, mode: ListingMode, style: CopyStyle): PrePublishIssue[] => {
   const issues: PrePublishIssue[] = [];
+  // 簡約文青型本來就不使用 emoji，emoji 相關檢查不適用。
+  const skipEmojiCheck = style === CopyStyle.MINIMAL;
 
   if (mode === ListingMode.SALE && /租金|賃料|敷金|押金|禮金/.test(text)) {
     issues.push({ level: 'error', message: '目前是買賣物件，但文案出現租金／押金／禮金等租賃用語，請確認文案類型。' });
@@ -155,12 +166,18 @@ const runPrePublishCheck = (text: string, data: PropertyData, mode: ListingMode)
   }
 
   const emojiMatches = text.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu) || [];
-  const lineCount = text.split('\n').filter(l => l.trim()).length || 1;
-  const density = emojiMatches.length / lineCount;
-  if (density > 1.5) {
-    issues.push({ level: 'warn', message: `emoji 密度偏高（平均每行 ${density.toFixed(1)} 個），閱讀起來可能太花，可考慮精簡。` });
-  } else if (emojiMatches.length === 0) {
-    issues.push({ level: 'warn', message: '完全沒有使用 emoji，貼文視覺上可能顯得單調。' });
+  if (skipEmojiCheck) {
+    if (emojiMatches.length > 0) {
+      issues.push({ level: 'warn', message: `簡約文青型不應出現 emoji，但文中偵測到 ${emojiMatches.length} 個，請移除。` });
+    }
+  } else {
+    const lineCount = text.split('\n').filter(l => l.trim()).length || 1;
+    const density = emojiMatches.length / lineCount;
+    if (density > 1.5) {
+      issues.push({ level: 'warn', message: `emoji 密度偏高（平均每行 ${density.toFixed(1)} 個），閱讀起來可能太花，可考慮精簡。` });
+    } else if (emojiMatches.length === 0) {
+      issues.push({ level: 'warn', message: '完全沒有使用 emoji，貼文視覺上可能顯得單調。' });
+    }
   }
 
   const dataNumbers = new Set(
@@ -182,7 +199,7 @@ const runPrePublishCheck = (text: string, data: PropertyData, mode: ListingMode)
   return issues;
 };
 
-type CoachTab = 'rewrite' | 'section' | 'tools' | 'language';
+type LanguageVersion = 'ZH' | TranslateLang;
 
 const App = () => {
   // --- Core State ---
@@ -204,18 +221,18 @@ const App = () => {
   const [customRewritePrompt, setCustomRewritePrompt] = useState("");
   const rewriteInputRef = useRef<HTMLTextAreaElement>(null);
   const [isTranslating, setIsTranslating] = useState<TranslateLang | null>(null);
+  const [translatedVersions, setTranslatedVersions] = useState<Partial<Record<TranslateLang, string>>>({});
+  const [activeLanguage, setActiveLanguage] = useState<LanguageVersion>('ZH');
   const [generateCount, setGenerateCount] = useState<number>(1);
   const [variants, setVariants] = useState<string[]>([]);
+  const [suitableAudiences, setSuitableAudiences] = useState<SuitableAudience[]>(
+    () => loadLS<SuitableAudience[]>(LS_KEYS.suitableAudiences, [])
+  );
 
-  // Phase 3: AI 寫作教練 State
+  // 文章調整 State
   const [showCoach, setShowCoach] = useState(false);
-  const [coachTab, setCoachTab] = useState<CoachTab>('rewrite');
-  const [selectedAudience, setSelectedAudience] = useState<string | null>(null);
-  const [toneValues, setToneValues] = useState({ friendliness: 50, length: 50, energy: 50 });
   const [hookOptions, setHookOptions] = useState<string[]>([]);
   const [isGeneratingHooks, setIsGeneratingHooks] = useState(false);
-  const [suggestedTags, setSuggestedTags] = useState<string[]>([]);
-  const [isSuggestingTags, setIsSuggestingTags] = useState(false);
   const [checkResults, setCheckResults] = useState<PrePublishIssue[] | null>(null);
 
   // History State
@@ -234,6 +251,7 @@ const App = () => {
   useEffect(() => { localStorage.setItem(LS_KEYS.terminology, JSON.stringify(terminology)); }, [terminology]);
   useEffect(() => { localStorage.setItem(LS_KEYS.hashtags, JSON.stringify(hashtags)); }, [hashtags]);
   useEffect(() => { localStorage.setItem(LS_KEYS.saved, JSON.stringify(savedListings)); }, [savedListings]);
+  useEffect(() => { localStorage.setItem(LS_KEYS.suitableAudiences, JSON.stringify(suitableAudiences)); }, [suitableAudiences]);
 
   // AI 改文輸入框：打字時自動長高，上限 200px 後內部捲動；清空（送出後）自動縮回單行
   useEffect(() => {
@@ -261,8 +279,9 @@ const App = () => {
   const updateCurrentHistory = (text: string) => {
     setGeneratedText(text);
     setHookOptions([]);
-    setSuggestedTags([]);
     setCheckResults(null);
+    setTranslatedVersions({});
+    setActiveLanguage('ZH');
     if (historyIndex >= 0) {
       const newHistory = [...textHistory];
       newHistory[historyIndex] = text;
@@ -273,6 +292,8 @@ const App = () => {
   const pushToHistory = (text: string, reset: boolean = false) => {
     setGeneratedText(text);
     setCheckResults(null);
+    setTranslatedVersions({});
+    setActiveLanguage('ZH');
     if (reset) {
       setTextHistory([text]);
       setHistoryIndex(0);
@@ -290,8 +311,9 @@ const App = () => {
       setHistoryIndex(newIndex);
       setGeneratedText(textHistory[newIndex]);
       setHookOptions([]);
-      setSuggestedTags([]);
       setCheckResults(null);
+      setTranslatedVersions({});
+      setActiveLanguage('ZH');
     }
   };
 
@@ -301,8 +323,9 @@ const App = () => {
       setHistoryIndex(newIndex);
       setGeneratedText(textHistory[newIndex]);
       setHookOptions([]);
-      setSuggestedTags([]);
       setCheckResults(null);
+      setTranslatedVersions({});
+      setActiveLanguage('ZH');
     }
   };
 
@@ -331,11 +354,12 @@ const App = () => {
   // --- Saved Listings Management ---
   const saveCurrentListing = () => {
     if (!generatedText) return;
-    const firstLine = generatedText.split('\n').find(l => l.trim()) || '未命名';
+    const textToSave = activeLanguage === 'ZH' ? generatedText : translatedVersions[activeLanguage] || generatedText;
+    const firstLine = textToSave.split('\n').find(l => l.trim()) || '未命名';
     const newListing: SavedListing = {
       id: Math.random().toString(36).substring(7),
       title: firstLine.substring(0, 40),
-      text: generatedText,
+      text: textToSave,
       mode
     };
     setSavedListings(prev => [newListing, ...prev]);
@@ -403,6 +427,8 @@ const App = () => {
   const handleGenerateText = async () => {
     setIsGenerating(true);
     setVariants([]);
+    setTranslatedVersions({});
+    setActiveLanguage('ZH');
     const resolvedMode = inferListingMode(propertyData, mode);
     if (resolvedMode !== mode) {
       setMode(resolvedMode);
@@ -410,15 +436,24 @@ const App = () => {
     }
     try {
       const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
+      const audiencesForGeneration = resolvedMode === ListingMode.RENTAL ? suitableAudiences : [];
       if (generateCount > 1) {
-        const results = await Promise.all(
-          Array.from({ length: generateCount }, (_, i) =>
-            generateListingText(propertyData, resolvedMode, terminology, hashtags, copyStyle, imageParts, VARIATION_HINTS[i] || "")
-          )
+        const results = await withTimeout(
+          Promise.all(
+            Array.from({ length: generateCount }, (_, i) =>
+              generateListingText(propertyData, resolvedMode, terminology, hashtags, copyStyle, imageParts, VARIATION_HINTS[i] || "", audiencesForGeneration)
+            )
+          ),
+          90_000,
+          '文案生成逾時'
         );
         setVariants(results);
       } else {
-        const text = await generateListingText(propertyData, resolvedMode, terminology, hashtags, copyStyle, imageParts);
+        const text = await withTimeout(
+          generateListingText(propertyData, resolvedMode, terminology, hashtags, copyStyle, imageParts, "", audiencesForGeneration),
+          90_000,
+          '文案生成逾時'
+        );
         pushToHistory(text, true);
       }
     } catch (error) {
@@ -438,11 +473,20 @@ const App = () => {
     if (!generatedText || !instruction.trim()) return;
     setIsRewriting(true);
     setHookOptions([]);
-    setSuggestedTags([]);
     setCheckResults(null);
     try {
       const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
-      const newText = await rewriteListingText(generatedText, instruction, terminology, imageParts, maxBodyChars);
+      // 簡約文青型沒有 emoji 版的適合族群區塊，改寫時不要再插入。
+      const isMinimalStyle = copyStyle === CopyStyle.MINIMAL;
+      const audiencesForRewrite = mode === ListingMode.RENTAL && !isMinimalStyle ? suitableAudiences : [];
+      const finalInstruction = isMinimalStyle
+        ? `${instruction}\n維持簡約文青型版型：不要加入任何 emoji、hashtag 或聯絡資訊，第一行保持以「｜」開頭的 Hook，分隔線維持「────────────」。`
+        : instruction;
+      const newText = await withTimeout(
+        rewriteListingText(generatedText, finalInstruction, terminology, imageParts, maxBodyChars, audiencesForRewrite),
+        60_000,
+        '修改逾時'
+      );
       pushToHistory(newText, false);
       setCustomRewritePrompt("");
     } catch (error) {
@@ -458,11 +502,11 @@ const App = () => {
     setIsTranslating(lang);
     setIsRewriting(true);
     setHookOptions([]);
-    setSuggestedTags([]);
     setCheckResults(null);
     try {
-      const newText = await translateListingText(generatedText, lang);
-      pushToHistory(newText, false);
+      const newText = await withTimeout(translateListingText(generatedText, lang), 60_000, '翻譯逾時');
+      setTranslatedVersions(prev => ({ ...prev, [lang]: newText }));
+      setActiveLanguage(lang);
     } catch (error) {
       console.error('Translation failed', error);
       alert('翻譯失敗，原文已完整保留，請稍後重試。');
@@ -472,66 +516,7 @@ const App = () => {
     }
   };
 
-  // --- Phase 3: AI 寫作教練 Handlers ---
-  const toneDescription = (key: keyof typeof toneValues, value: number) => {
-    const levels = value < 20 ? 0 : value < 40 ? 1 : value < 60 ? 2 : value < 80 ? 3 : 4;
-    const labels = {
-      friendliness: ['非常親切', '偏親切', '自然', '偏專業', '非常專業'],
-      length: ['極精簡 ≤260字', '精簡 ≤340字', '適中', '較詳盡', '非常詳盡'],
-      energy: ['沉穩克制', '偏平實', '自然', '較有活力', '熱情吸睛'],
-    };
-    return labels[key][levels];
-  };
-
-  const buildToneInstruction = (): string => {
-    const audience = AUDIENCE_PRESETS.find(item => item.id === selectedAudience);
-    const friendlinessRule = toneValues.friendliness < 20
-      ? '使用自然口語、短句與直接稱呼，避免官腔、艱深術語及過度推銷。'
-      : toneValues.friendliness < 40
-        ? '語氣溫和易讀，可使用少量口語，但保持資訊清楚。'
-        : toneValues.friendliness < 60
-          ? '使用自然、中性的台灣繁體中文。'
-          : toneValues.friendliness < 80
-            ? '使用有條理的專業語氣，避免口語助詞與誇張形容。'
-            : '使用正式、精準、商務式語氣；以可驗證資訊為主，不用口語、感嘆詞或情緒化推銷。';
-    const lengthRule = toneValues.length < 20
-      ? '【硬性篇幅限制】Hashtag 不計，正文最多 260 個中文字元。刪除重複敘述、制式服務介紹、次要賣點與冗長 CTA；只保留價格、車站與步行時間、格局、面積、最重要的 3 個特色及聯絡方式。不得為了湊格式而增加文字。'
-      : toneValues.length < 40
-        ? '【硬性篇幅限制】Hashtag 不計，正文最多 340 個中文字元。刪除重複段落、次要形容與冗長 CTA，優先保留價格、交通、格局、面積、重要特色及聯絡方式。'
-        : toneValues.length < 60
-          ? '篇幅維持與原文接近，刪除明顯重複的句子。'
-          : toneValues.length < 80
-            ? '可在原始資料足夠時補充解釋，但正文不要超過原文的 1.25 倍。'
-            : '可更完整地組織原文已有資訊，但正文不要超過原文的 1.5 倍。';
-    const energyRule = toneValues.energy < 20
-      ? '全文最多 2 個 emoji、不可使用驚嘆號，避免「必看、超值、搶手」等煽動詞。'
-      : toneValues.energy < 40
-        ? '降低情緒用語，每個段落最多 1 個 emoji，全文最多 1 個驚嘆號。'
-        : toneValues.energy < 60
-          ? '維持自然張力，emoji 與驚嘆號不超過原文密度。'
-          : toneValues.energy < 80
-            ? '可以增加節奏與行動感，但全文最多 6 個 emoji、2 個驚嘆號，不可製造虛假急迫感。'
-            : '開場可更吸睛並使用有力短句，但全文最多 8 個 emoji、3 個驚嘆號；禁止虛構稀缺、搶購或保證性說法。';
-    const parts = [
-      `親切／專業程度：${toneDescription('friendliness', toneValues.friendliness)}`,
-      `篇幅：${toneDescription('length', toneValues.length)}`,
-      `情緒張力：${toneDescription('energy', toneValues.energy)}`,
-    ];
-    if (audience) parts.unshift(`目標讀者：${audience.label.replace(/^\S+\s/, '')}；${audience.focus}`);
-    return `依照以下設定調整整體文案：${parts.join('；')}。${friendlinessRule} ${lengthRule} ${energyRule} 風格設定可調整段落、emoji 與標點，不必保持原有版型。只能重整原文已有資訊，不得推測或新增學區、治安、收益率、設備、距離等未提供的事實。凡保留在新版中的數字、價格、地址、站名、坪數、樓層與日期都必須與原文完全相同。輸出繁體中文。`;
-  };
-
-  const applyTone = () => {
-    const maxBodyChars = toneValues.length < 20 ? 260 : toneValues.length < 40 ? 340 : undefined;
-    handleRewrite(buildToneInstruction(), maxBodyChars);
-  };
-
-  const handlePolishOnly = () => {
-    const base = customRewritePrompt.trim() || '請潤飾文字讓語句更流暢自然';
-    const instruction = `${base}。【重要限制】這是純潤色模式：絕對不可以新增、修改、刪除任何數字、價格、地址、車站名、坪數、樓層、日期等事實資訊，也不可以新增原文沒有的賣點或設備；只能調整詞句的順暢度與語感，保持格式、emoji、結構完全不變，輸出繁體中文。`;
-    handleRewrite(instruction);
-    setCustomRewritePrompt('');
-  };
+  // --- 文章調整 Handlers ---
 
   const handleGenerateHooks = async () => {
     if (!generatedText || isGeneratingHooks || isRewriting) return;
@@ -539,7 +524,8 @@ const App = () => {
     setHookOptions([]);
     try {
       const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
-      const hooks = await generateHooks(propertyData, mode, imageParts);
+      const audiencesForTitle = mode === ListingMode.RENTAL && copyStyle !== CopyStyle.MINIMAL ? suitableAudiences : [];
+      const hooks = await withTimeout(generateHooks(propertyData, mode, imageParts, generatedText, audiencesForTitle, copyStyle), 60_000, '標題產生逾時');
       setHookOptions(hooks);
       if (hooks.length === 0) alert('目前無法產生標題，請稍後重試。');
     } finally {
@@ -549,40 +535,33 @@ const App = () => {
 
   const applyHook = (hook: string) => {
     if (!generatedText) return;
-    const cleanHook = hook.trim();
-    const firstLine = generatedText.split('\n').find(line => line.trim())?.trim();
-    // 安全優先：無法可靠判斷使用者是否已有標題，因此永遠採用插入，絕不覆蓋原文。
-    // 若同一個 Hook 已經位於文案開頭，則只關閉選項，不重複加入。
-    if (firstLine !== cleanHook) {
-      pushToHistory(`${cleanHook}\n\n${generatedText.replace(/^\s+/, '')}`, false);
+    let cleanHook = hook.trim();
+    if (copyStyle === CopyStyle.MINIMAL && !cleanHook.startsWith('｜')) {
+      cleanHook = `｜${cleanHook.replace(/^[|｜]\s*/, '')}`;
     }
+    if (mode === ListingMode.RENTAL && copyStyle !== CopyStyle.MINIMAL && cleanHook.startsWith('【') && suitableAudiences.length > 0) {
+      const eligibilityAudiences = suitableAudiences.filter(audience => audience !== '社會人');
+      const suffix = eligibilityAudiences.length > 0 ? `${eligibilityAudiences.join(' ')}OK` : '社會人推薦';
+      cleanHook = cleanHook.replace(/^【([^\n】]+)】/, (_, title: string) => {
+        const baseTitle = title.replace(/\s+(?:(?:(?:海外審查|留學生|打工度假)\s*)+OK|社會人推薦)$/, '').trim();
+        return `【${baseTitle} ${suffix}】`;
+      });
+    }
+    const lines = generatedText.split('\n');
+    const titleIndex = lines.findIndex(line => line.trim());
+    if (titleIndex < 0) return;
+    lines[titleIndex] = cleanHook;
+    pushToHistory(lines.join('\n'), false);
     setHookOptions([]);
   };
 
-  const handleSuggestHashtags = async () => {
-    if (!generatedText || isSuggestingTags || isRewriting) return;
-    setIsSuggestingTags(true);
-    setSuggestedTags([]);
-    try {
-      const tags = await suggestHashtags(propertyData, mode, generatedText);
-      setSuggestedTags(tags);
-      if (tags.length === 0) alert('目前無法取得 Hashtag 建議，請稍後重試。');
-    } finally {
-      setIsSuggestingTags(false);
-    }
-  };
-
-  const insertHashtag = (tag: string) => {
-    if (!generatedText || generatedText.includes(tag)) return;
-    pushToHistory(`${generatedText.replace(/\s+$/, '')} ${tag}`, false);
-  };
-
   const handlePrePublishCheck = () => {
-    setCheckResults(runPrePublishCheck(generatedText, propertyData, mode));
+    setCheckResults(runPrePublishCheck(generatedText, propertyData, mode, copyStyle));
   };
 
   const copyToClipboard = () => {
-    navigator.clipboard.writeText(generatedText);
+    const currentText = activeLanguage === 'ZH' ? generatedText : translatedVersions[activeLanguage] || generatedText;
+    navigator.clipboard.writeText(currentText);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -598,12 +577,19 @@ const App = () => {
         { v: CopyStyle.CLASSIC, label: '經典條列式' },
         { v: CopyStyle.EDITORIAL, label: '編輯雜誌風 ✨' },
         { v: CopyStyle.SHORT, label: 'Threads 短文雜誌風' },
+        { v: CopyStyle.MINIMAL, label: '簡約文青型' },
       ]
     : [
         { v: CopyStyle.CLASSIC, label: '經典條列式' },
         { v: CopyStyle.EDITORIAL, label: '編輯雜誌風 ✨' },
         { v: CopyStyle.SHORT, label: 'Threads 短文雜誌風' },
+        { v: CopyStyle.MINIMAL, label: '簡約文青型' },
       ];
+  const activeText = activeLanguage === 'ZH' ? generatedText : translatedVersions[activeLanguage] || '';
+  const updateActiveText = (text: string) => {
+    if (activeLanguage === 'ZH') updateCurrentHistory(text);
+    else setTranslatedVersions(prev => ({ ...prev, [activeLanguage]: text }));
+  };
 
   return (
     <div className="h-screen flex flex-col overflow-hidden">
@@ -630,7 +616,7 @@ const App = () => {
           </button>
           <button
             className={`segment-btn w-1/2 text-center ${!isRental ? 'active' : ''}`}
-            onClick={() => { setMode(ListingMode.SALE); setModeDetectionNotice(''); setPropertyData(INITIAL_PROPERTY_DATA); setCopyStyle(CopyStyle.CLASSIC); setVariants([]); }}
+            onClick={() => { setMode(ListingMode.SALE); setModeDetectionNotice(''); setPropertyData(INITIAL_PROPERTY_DATA); setVariants([]); }}
           >
             買賣
           </button>
@@ -875,19 +861,62 @@ const App = () => {
                   <label className="field-label">特色重點 (AI 將轉化為流暢文案)</label>
                   <textarea value={propertyData.features} onChange={(e) => handleInputChange('features', e.target.value)} className="apple-input resize-none h-20 text-[13px]" placeholder="輸入特點，逗號分隔..." />
                 </div>
+
+                {isRental && (
+                  <div className="rounded-xl border border-indigo-100 bg-indigo-50/55 p-4">
+                    <div className="flex items-start justify-between gap-4 mb-3">
+                      <div>
+                        <div className="text-[13px] font-semibold text-gray-800 flex items-center gap-1.5">
+                          <Users className="w-4 h-4 text-indigo-500" /> 適合族群
+                        </div>
+                        <p className="text-[11px] text-gray-500 mt-1">可複選；只會刊登你勾選的項目，不由 AI 自行判斷。</p>
+                      </div>
+                      {suitableAudiences.length > 0 && (
+                        <button onClick={() => setSuitableAudiences([])} className="text-[11px] text-gray-400 hover:text-gray-700 shrink-0">清除</button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {SUITABLE_AUDIENCE_OPTIONS.map((audience) => {
+                        const selected = suitableAudiences.includes(audience);
+                        return (
+                          <button
+                            key={audience}
+                            type="button"
+                            aria-pressed={selected}
+                            onClick={() => setSuitableAudiences(prev => selected ? prev.filter(item => item !== audience) : [...prev, audience])}
+                            className={`py-2 px-2 rounded-lg border text-[12px] font-medium transition flex items-center justify-center gap-1.5 ${selected ? 'bg-indigo-500 border-indigo-500 text-white shadow-sm' : 'bg-white/80 border-gray-200 text-gray-600 hover:border-indigo-300 hover:bg-white'}`}
+                          >
+                            <span>{selected ? '✓' : '○'}</span>{audience}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {suitableAudiences.length > 0 && (
+                      <div className="mt-3 pt-3 border-t border-indigo-100 text-[12px] leading-6 text-gray-600">
+                        <div className="font-semibold text-gray-700">📌 適合族群</div>
+                        <div>{suitableAudiences.map(item => `⭕ ${item}`).join(' ')}</div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* 文案風格 + 版本數 + 生成 */}
               <div className="mt-8 pt-6 border-t border-gray-200/50">
                 <div className="flex items-center justify-between mb-4">
                   <span className="text-[13px] font-semibold text-gray-700">文案風格</span>
-                  {(copyStyle === CopyStyle.EDITORIAL || copyStyle === CopyStyle.SHORT) && (
+                  {(copyStyle === CopyStyle.EDITORIAL || copyStyle === CopyStyle.SHORT || copyStyle === CopyStyle.MINIMAL) && (
                     <span className="text-[11px] text-blue-500 flex items-center gap-1">
                       <Sparkles className="w-3 h-3" /> 會參考上傳照片描述室內
                     </span>
                   )}
                 </div>
-                <div className={`grid ${isRental ? 'grid-cols-3' : 'grid-cols-2'} gap-2 mb-5`}>
+                {copyStyle === CopyStyle.MINIMAL && (
+                  <p className="text-[11px] text-gray-500 leading-5 mb-3">
+                    無 emoji、無 Hashtag、無聯絡資訊的簡約文青版型；第一行為「｜」開頭的 Hook，分隔線使用 ────────────。
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-2 mb-5">
                   {styleOptions.map((opt) => (
                     <button
                       key={opt.v}
@@ -959,15 +988,15 @@ const App = () => {
             <div className="h-14 border-b border-gray-200/40 bg-white/40 flex items-center justify-between px-5 flex-shrink-0">
               <span className="text-[13px] font-semibold text-gray-800">文案結果</span>
               <div className="flex items-center gap-1">
-                <button onClick={handleUndo} disabled={historyIndex <= 0} className="p-2 text-gray-500 hover:text-gray-900 transition hover:bg-black/5 rounded-md disabled:opacity-30" title="復原"><Undo2 className="w-3.5 h-3.5" /></button>
-                <button onClick={handleRedo} disabled={historyIndex >= textHistory.length - 1} className="p-2 text-gray-500 hover:text-gray-900 transition hover:bg-black/5 rounded-md disabled:opacity-30" title="重做"><Redo2 className="w-3.5 h-3.5" /></button>
+                <button onClick={handleUndo} disabled={activeLanguage !== 'ZH' || historyIndex <= 0} className="p-2 text-gray-500 hover:text-gray-900 transition hover:bg-black/5 rounded-md disabled:opacity-30" title="復原"><Undo2 className="w-3.5 h-3.5" /></button>
+                <button onClick={handleRedo} disabled={activeLanguage !== 'ZH' || historyIndex >= textHistory.length - 1} className="p-2 text-gray-500 hover:text-gray-900 transition hover:bg-black/5 rounded-md disabled:opacity-30" title="重做"><Redo2 className="w-3.5 h-3.5" /></button>
                 <div className="w-px h-4 bg-gray-300 mx-2"></div>
                 {generatedText && (
                   <button
                     onClick={() => setShowCoach(s => !s)}
                     className={`text-[12px] font-medium px-3 py-1.5 rounded-lg border transition flex items-center gap-1.5 ${showCoach ? 'bg-indigo-500 text-white border-indigo-600/20 shadow-sm' : 'text-gray-700 bg-white shadow-sm border-gray-200 hover:bg-indigo-50 hover:border-indigo-300'}`}
                   >
-                    <SlidersHorizontal className="w-3 h-3" /> 寫作教練
+                    <SlidersHorizontal className="w-3 h-3" /> 文章調整
                   </button>
                 )}
                 {generatedText && (
@@ -981,6 +1010,25 @@ const App = () => {
                 </button>
               </div>
             </div>
+
+            {generatedText && Object.keys(translatedVersions).length > 0 && (
+              <div className="px-5 py-2 border-b border-gray-200/40 bg-white/30 flex items-center gap-1.5 flex-shrink-0">
+                {([
+                  ['ZH', '中文版'],
+                  ...(translatedVersions.JA ? [['JA', '日文版']] : []),
+                  ...(translatedVersions.EN ? [['EN', '英文版']] : []),
+                ] as [LanguageVersion, string][]).map(([lang, label]) => (
+                  <button
+                    key={lang}
+                    onClick={() => setActiveLanguage(lang)}
+                    className={`text-[11px] px-3 py-1.5 rounded-lg border transition ${activeLanguage === lang ? 'bg-indigo-500 border-indigo-500 text-white' : 'bg-white/70 border-gray-200 text-gray-600 hover:border-indigo-300'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <span className="ml-auto text-[10px] text-gray-400">不同語言分開保存，不會覆蓋中文版</span>
+              </div>
+            )}
 
             {/* Text Area */}
             <div className="flex-1 overflow-y-auto p-6 relative min-h-[300px]">
@@ -1012,8 +1060,8 @@ const App = () => {
                 </div>
               ) : generatedText ? (
                 <textarea
-                  value={generatedText}
-                  onChange={(e) => updateCurrentHistory(e.target.value)}
+                  value={activeText}
+                  onChange={(e) => updateActiveText(e.target.value)}
                   className="w-full h-full min-h-[400px] bg-transparent border-none outline-none resize-none text-[14px] leading-relaxed text-[#333336] whitespace-pre-wrap"
                 />
               ) : (
@@ -1028,81 +1076,84 @@ const App = () => {
             </div>
 
             {generatedText && (
-              <div className="px-6 pb-2 text-right text-xs text-gray-400 flex-shrink-0">{generatedText.length} 字元</div>
+              <div className="px-6 pb-2 text-right text-xs text-gray-400 flex-shrink-0">{activeText.length} 字元</div>
             )}
 
-            {/* AI 寫作教練（Phase 3） */}
+            {/* 文章調整：單一流程，避免功能重疊 */}
             {generatedText && showCoach && (
               <div className="coach-panel border-t border-indigo-100 bg-indigo-50/40 flex-shrink-0">
-                <div className="coach-tabs" role="tablist" aria-label="寫作教練功能">
-                  {([
-                    ['rewrite', '整體改寫'], ['section', '局部修改'], ['tools', '發文工具'], ['language', '翻譯']
-                  ] as [CoachTab, string][]).map(([id, label]) => (
-                    <button key={id} role="tab" aria-selected={coachTab === id} onClick={() => setCoachTab(id)} className={`coach-tab ${coachTab === id ? 'active' : ''}`}>{label}</button>
-                  ))}
+                <div className="px-4 pt-3 pb-2 border-b border-indigo-100/70 flex items-center justify-between">
+                  <div>
+                    <div className="text-[13px] font-semibold text-gray-800">文章調整</div>
+                    <div className="text-[10px] text-gray-400 mt-0.5">物件事實、適合族群、聯絡方式與標籤會固定保留</div>
+                  </div>
+                  {activeLanguage !== 'ZH' && <button onClick={() => setActiveLanguage('ZH')} className="text-[11px] text-indigo-600 font-medium">回中文版調整</button>}
                 </div>
 
-                <div className="p-4 space-y-3 max-h-[320px] overflow-y-auto no-scrollbar">
-                  {coachTab === 'rewrite' && <>
-                    <div>
-                      <div className="coach-label"><Users className="w-3.5 h-3.5" /> 目標讀者 <span>選填，不會立即改寫</span></div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {AUDIENCE_PRESETS.map((opt) => <button key={opt.id} onClick={() => setSelectedAudience(a => a === opt.id ? null : opt.id)} className={`choice-chip ${selectedAudience === opt.id ? 'active' : ''}`}>{opt.label}</button>)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="coach-label"><Sparkles className="w-3.5 h-3.5" /> 快速風格</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {STYLE_PRESETS.map(opt => {
-                          const isActive = toneValues.friendliness === opt.values.friendliness && toneValues.length === opt.values.length && toneValues.energy === opt.values.energy;
-                          return <button key={opt.label} onClick={() => setToneValues(opt.values)} className={`choice-chip ${isActive ? 'active' : ''}`}>{opt.label}</button>;
-                        })}
-                      </div>
-                    </div>
-                    <div className="tone-card">
-                      {TONE_AXES.map((axis) => (
-                        <label key={axis.key} className="tone-row">
-                          <span className="tone-name">{axis.left} ↔ {axis.right}</span>
-                          <input type="range" min={0} max={100} step={5} value={toneValues[axis.key]} onChange={(e) => setToneValues(prev => ({ ...prev, [axis.key]: Number(e.target.value) }))} />
-                          <span className="tone-value">{toneDescription(axis.key, toneValues[axis.key])}</span>
-                        </label>
+                <div className="p-4 space-y-4 max-h-[470px] overflow-y-auto no-scrollbar">
+                  <fieldset disabled={activeLanguage !== 'ZH'} className="space-y-4 disabled:opacity-50">
+                  <section>
+                    <div className="coach-label"><Sparkles className="w-3.5 h-3.5" /> 快速調整 <span>一次只做一件事</span></div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {QUICK_REWRITE_ACTIONS.map(action => (
+                        <button key={action.label} onClick={() => handleRewrite(action.instruction, action.maxBodyChars)} disabled={isRewriting} className="action-card text-left">
+                          {action.label}<small>{action.description}</small>
+                        </button>
                       ))}
                     </div>
-                    <button onClick={applyTone} disabled={isRewriting} className="coach-primary"><Wand2 className="w-4 h-4" /> 依以上設定改寫全文</button>
-                    <p className="coach-help">
-                      {toneValues.length < 40
-                        ? `精簡模式會刪除次要內容；正文上限 ${toneValues.length < 20 ? '260' : '340'} 字，核心物件資訊仍會保留。`
-                        : '不會新增或改動物件事實；只調整訴求順序、篇幅和語氣。'}
-                    </p>
-                  </>}
+                  </section>
 
-                  {coachTab === 'section' && <>
-                    <div className="coach-label">選擇只要修改的段落</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      {SECTION_PRESETS.map(opt => <button key={opt.label} onClick={() => handleRewrite(opt.prompt)} disabled={isRewriting} className="action-card">{opt.label}<small>其餘內容保持不變</small></button>)}
-                    </div>
-                    <button onClick={handleGenerateHooks} disabled={isGeneratingHooks || isRewriting} className="action-card w-full text-left">
-                      <span className="flex items-center gap-2">{isGeneratingHooks ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lightbulb className="w-4 h-4 text-amber-500" />} 產生 5 個開場標題</span><small>選擇後插入文案最前面，不會刪除原文</small>
-                    </button>
-                  </>}
-
-                  {coachTab === 'tools' && <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <button onClick={handlePolishOnly} disabled={isRewriting} className="action-card"><span className="flex items-center gap-2"><ShieldCheck className="w-4 h-4 text-emerald-500" /> 安全潤飾</span><small>只修順暢度，不動事實</small></button>
-                    <button onClick={handleSuggestHashtags} disabled={isSuggestingTags || isRewriting} className="action-card"><span className="flex items-center gap-2">{isSuggestingTags ? <Loader2 className="w-4 h-4 animate-spin" /> : <Hash className="w-4 h-4 text-blue-500" />} 建議 Hashtag</span><small>預覽後逐一加入</small></button>
-                    <button onClick={handlePrePublishCheck} disabled={isRewriting} className="action-card"><span className="flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-violet-500" /> 檢查發文風險</span><small>數字、符號與 emoji</small></button>
-                  </div>}
-
-                  {coachTab === 'language' && <>
-                    <p className="text-xs text-gray-600">翻譯會成為新的編輯版本，可用上方「復原」回到中文版。重要版本建議先儲存。</p>
+                  <section className="pt-3 border-t border-indigo-100/70">
+                    <div className="coach-label">局部修改 <span>其他區塊保持不變</span></div>
                     <div className="grid grid-cols-2 gap-2">
-                      <button onClick={() => handleTranslate('JA')} disabled={isRewriting} className="action-card text-center">{isTranslating === 'JA' ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : '🇯🇵 日文版'}<small>自然日本房產用語</small></button>
-                      <button onClick={() => handleTranslate('EN')} disabled={isRewriting} className="action-card text-center">{isTranslating === 'EN' ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : '🇬🇧 英文版'}<small>自然國際受眾用語</small></button>
+                      <button onClick={handleGenerateHooks} disabled={isGeneratingHooks || isRewriting} className="action-card text-left">
+                        <span className="flex items-center gap-1.5">{isGeneratingHooks ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Lightbulb className="w-3.5 h-3.5 text-amber-500" />} 更換標題</span><small>選擇後取代原標題</small>
+                      </button>
+                      {SECTION_REWRITE_ACTIONS.filter(action => action.label !== '修改開場' || copyStyle !== CopyStyle.CLASSIC).map(action => (
+                        <button key={action.label} onClick={() => handleRewrite(action.instruction)} disabled={isRewriting} className="action-card text-left">
+                          {action.label}<small>{action.description}</small>
+                        </button>
+                      ))}
                     </div>
-                  </>}
+                  </section>
+
+                  <section className="pt-3 border-t border-indigo-100/70">
+                    <div className="coach-label">自訂修改 <span>預設保護所有物件事實與固定尾段</span></div>
+                    <div className="relative flex items-end gap-1 bg-white rounded-xl border border-gray-200 shadow-sm focus-within:border-indigo-300 focus-within:ring-2 focus-within:ring-indigo-100 transition-all p-1">
+                      <textarea
+                        ref={rewriteInputRef}
+                        rows={1}
+                        value={customRewritePrompt}
+                        onChange={(e) => setCustomRewritePrompt(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                            e.preventDefault();
+                            handleRewrite(customRewritePrompt);
+                          }
+                        }}
+                        className="flex-1 bg-transparent border-none outline-none text-[12px] px-3 py-1.5 text-gray-800 resize-none overflow-y-auto leading-relaxed no-scrollbar"
+                        placeholder="例如：設備順序改成生活便利性優先"
+                      />
+                      <button onClick={() => handleRewrite(customRewritePrompt)} disabled={isRewriting || !customRewritePrompt.trim()} className="w-8 h-8 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white flex items-center justify-center transition disabled:opacity-40 shrink-0">
+                        <SendHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </section>
+
+                  </fieldset>
+
+                  <section className="pt-3 border-t border-indigo-100/70">
+                    <div className="coach-label">發文前</div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <button onClick={handlePrePublishCheck} disabled={isRewriting} className="action-card text-center"><CheckCircle2 className="w-4 h-4 text-violet-500 mx-auto" /><small>檢查內容</small></button>
+                      <button onClick={() => handleTranslate('JA')} disabled={isRewriting} className="action-card text-center">{isTranslating === 'JA' ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : '🇯🇵'}<small>{translatedVersions.JA ? '更新日文版' : '產生日文版'}</small></button>
+                      <button onClick={() => handleTranslate('EN')} disabled={isRewriting} className="action-card text-center">{isTranslating === 'EN' ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : '🇬🇧'}<small>{translatedVersions.EN ? '更新英文版' : '產生英文版'}</small></button>
+                    </div>
+                  </section>
 
                 {hookOptions.length > 0 && (
                   <div className="bg-white/70 rounded-xl p-3 border border-white/60 space-y-1.5">
-                    <span className="text-[10px] font-bold text-amber-500 uppercase flex items-center gap-1"><Lightbulb className="w-3 h-3" /> 選一個插入文案最前面（不會覆蓋原文）</span>
+                    <span className="text-[10px] font-bold text-amber-500 uppercase flex items-center gap-1"><Lightbulb className="w-3 h-3" /> 選一個取代目前標題</span>
                     {hookOptions.map((h, i) => (
                       <button
                         key={i}
@@ -1112,24 +1163,6 @@ const App = () => {
                         {h}
                       </button>
                     ))}
-                  </div>
-                )}
-
-                {/* Hashtag 建議 */}
-                {suggestedTags.length > 0 && (
-                  <div className="bg-white/70 rounded-xl p-3 border border-white/60">
-                    <span className="text-[10px] font-bold text-blue-500 uppercase flex items-center gap-1 mb-2"><Hash className="w-3 h-3" /> 點擊加入文末</span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {suggestedTags.map((tag, i) => (
-                        <button
-                          key={i}
-                          onClick={() => insertHashtag(tag)}
-                          className="text-[11px] tag-chip py-1"
-                        >
-                          {tag}
-                        </button>
-                      ))}
-                    </div>
                   </div>
                 )}
 
@@ -1150,40 +1183,6 @@ const App = () => {
                     ))}
                   </div>
                 )}
-                </div>
-              </div>
-            )}
-
-            {/* AI Copilot 潤飾區 */}
-            {generatedText && (
-              <div className="p-4 border-t border-white/60 bg-white/40 flex-shrink-0">
-                <div className="relative flex items-end gap-1 bg-white rounded-2xl border border-gray-200 shadow-sm focus-within:border-blue-300 focus-within:ring-2 focus-within:ring-blue-100 transition-all p-1">
-                  <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-blue-100 to-purple-100 flex items-center justify-center text-blue-600 ml-1 flex-shrink-0">
-                    <Wand2 className="w-4 h-4" />
-                  </div>
-                  <textarea
-                    ref={rewriteInputRef}
-                    rows={1}
-                    value={customRewritePrompt}
-                    onChange={(e) => setCustomRewritePrompt(e.target.value)}
-                    onKeyDown={(e) => {
-                      // 中文/日文輸入法組字中(isComposing / keyCode 229)時，Enter 只用來確認候選字、消掉閃爍底線，不送出；
-                      // 組字結束後再按一次 Enter 才真的送出。Shift+Enter 換行。
-                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                        e.preventDefault();
-                        handleRewrite(customRewritePrompt);
-                      }
-                    }}
-                    className="flex-1 bg-transparent border-none outline-none text-[13px] px-3 py-1.5 text-gray-800 resize-none overflow-y-auto leading-relaxed no-scrollbar"
-                    placeholder="自訂修改，例如：把第二段縮短（請勿要求加入原始資料沒有的資訊）"
-                  />
-                  <button
-                    onClick={() => handleRewrite(customRewritePrompt)}
-                    disabled={isRewriting || !customRewritePrompt.trim()}
-                    className="w-8 h-8 rounded-full bg-blue-500 hover:bg-blue-600 text-white flex items-center justify-center transition shadow-sm mr-1 disabled:opacity-50 flex-shrink-0"
-                  >
-                    <SendHorizontal className="w-3.5 h-3.5" />
-                  </button>
                 </div>
               </div>
             )}

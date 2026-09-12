@@ -1,6 +1,6 @@
 
 import { GoogleGenAI, Type } from "@google/genai";
-import { ListingMode, CopyStyle, PropertyData, TerminologyItem, HashtagSet } from "../types";
+import { ListingMode, CopyStyle, PropertyData, TerminologyItem, HashtagSet, SuitableAudience } from "../types";
 
 const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 
@@ -16,24 +16,93 @@ TRANSPORTATION EXTRACTION:
 `;
 };
 
+const applySuitableAudienceBlock = (text: string, audiences: SuitableAudience[]): string => {
+  const withoutExistingBlock = text
+    .replace(/\n?📌\s*適合族群\s*\n(?:\s*⭕[^\n]*(?:\n|$))+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (audiences.length === 0) return withoutExistingBlock;
+
+  const block = `📌 適合族群\n${audiences.map(audience => `⭕ ${audience}`).join(' ')}`;
+  const insertionMarkers = [/\n(?=🇯🇵\s*在日台灣人仲介)/, /\n(?=在日台灣人仲介)/, /\n(?=📲\s*(?:馬上聯絡|Line))/, /\n(?=Line\s*[:：])/i, /\n(?=#)/];
+
+  for (const marker of insertionMarkers) {
+    if (marker.test(withoutExistingBlock)) {
+      return withoutExistingBlock.replace(marker, `\n\n${block}\n`);
+    }
+  }
+  return `${withoutExistingBlock}\n\n${block}`;
+};
+
+const applyAudienceHeadline = (text: string, audiences: SuitableAudience[]): string => {
+  if (audiences.length === 0 || !text.trimStart().startsWith('【')) return text;
+
+  const eligibilityAudiences = audiences.filter(audience => audience !== '社會人');
+  const headlineSuffix = eligibilityAudiences.length > 0
+    ? `${eligibilityAudiences.join(' ')}OK`
+    : audiences.includes('社會人') ? '社會人推薦' : '';
+
+  if (!headlineSuffix) return text;
+  return text.replace(/^【([^\n】]+)】/, (_, title: string) => {
+    const baseTitle = title
+      .trim()
+      .replace(/\s+(?:(?:(?:海外審查|留學生|打工度假)\s*)+OK|社會人推薦)$/, '')
+      .trim();
+    return `【${baseTitle} ${headlineSuffix}】`;
+  });
+};
+
+const finalizeSuitableAudience = (text: string, audiences: SuitableAudience[]): string =>
+  applyAudienceHeadline(applySuitableAudienceBlock(text, audiences), audiences);
+
+const extractProtectedFooter = (text: string): string => {
+  const markers = [
+    /\n(?=🇯🇵\s*在日台灣人仲介)/,
+    /\n(?=在日台灣人仲介為您服務)/,
+    /\n(?=台灣人Linus\s*最懂)/,
+    /\n(?=📲\s*Line\s*[:：])/,
+  ];
+  for (const marker of markers) {
+    const match = marker.exec(text);
+    if (match?.index !== undefined) return text.slice(match.index + 1).trim();
+  }
+  return '';
+};
+
+const restoreProtectedFooter = (original: string, draft: string): string => {
+  const originalFooter = extractProtectedFooter(original);
+  if (!originalFooter) return draft.trim();
+
+  const draftFooter = extractProtectedFooter(draft);
+  const draftBody = draftFooter
+    ? draft.slice(0, draft.lastIndexOf(draftFooter)).trim()
+    : draft.trim();
+  return `${draftBody}\n\n${originalFooter}`;
+};
+
 const RENTAL_TEMPLATE = `
 【{Area} ❀ {Station} 徒歩{Min}分】
 💰 租金：{Price} (管理費 {ManagementFee})
 ✨ 禮金 {KeyMoney} ／ 押金 {Deposit}
--
-🚶‍♂️ 交通方便
-🚃 {Line_Station_Combined}
--
-🏠 房屋亮點
+
+━━━━━━━━━━━━━━
+
+🚃 交通
+{Line_Station_Combined}
+
+🏠 物件資訊
 🏢 {Floor}階／{Layout}／{Size}㎡／{Structure}
 📅 入居日期：{MoveInDate}
+
+⭐ 重點設備
 {Features_List}
--
-{Explicit_Eligibility_Only}
--
+
+━━━━━━━━━━━━━━
+
 在日台灣人仲介為您服務
 ✔️ 提供全中文溝通，協助處理租房、水電瓦斯、網路開通！
--
+
 📲 馬上聯絡，快速找房！
 ☛ Line : linus0922
 ☛ Wechat : linus352410
@@ -156,6 +225,101 @@ const EDITORIAL_SALE_TEMPLATE = `
 {Mode_Specific_Hashtags}
 `;
 
+// 簡約文青型（Threads／IG／FB）：無 emoji、無 hashtag，固定版型但文字每次重寫
+const MINIMAL_RENTAL_TEMPLATE = `
+｜{Hook}
+
+{Area_Narrative}
+
+{Property_Narrative}
+
+────────────
+
+{Layout}｜{Size}㎡{Room_Size_Optional}
+{Station_1} 徒歩{Min_1}分
+{Station_2} 徒歩{Min_2}分
+
+{Feature_1}・{Feature_2}・{Feature_3}
+{Feature_4}・{Feature_5}・{Feature_6}
+
+租金 {Price}｜管理費 {ManagementFee}
+禮金{KeyMoney}｜押金{Deposit}
+{MoveInDate}
+
+────────────
+
+{Explicit_Eligibility_Only}
+`;
+
+const MINIMAL_SALE_TEMPLATE = `
+｜{Hook}
+
+{Area_Narrative}
+
+{Property_Narrative}
+
+────────────
+
+{Layout}｜{Size}㎡｜{Floor_Detail}
+{Station_1} 徒歩{Min_1}分
+{Station_2} 徒歩{Min_2}分
+
+{Building_Feature_Line}
+{Kitchen_Feature_Line}
+{Bath_Feature_Line}
+
+售價 {Price}
+管理費 {ManagementFee}／月
+修繕積立金 {RepairFund}／月
+
+────────────
+
+{Year_Month}築｜{Structure}
+專有面積 {Size}㎡｜陽台 {Balcony_Size}㎡
+{Address}
+
+自住・貸款諮詢・購屋資料準備・價格協商可相談
+`;
+
+const MINIMAL_STYLE_RULES = `
+【語言與風格】
+- 使用台灣繁體中文，像熟悉東京生活與房地產的真人房仲在寫：自然、簡潔、有生活感。
+- 不要過度文藝、矯情，也不要像廣告公司文案。整體感覺是日本生活誌／東京街區觀察：簡約、不吵、有畫面但資訊清楚。
+- 絕對不使用任何 emoji 或圖示（例如 ● ✅ 🏠 🚃 📍 ✨ ⭐ ✓ ✔ ❀ ░ 等一律禁止）。
+- 只能使用「｜」「・」「／」與分隔線「────────────」這類簡單符號。
+- 不使用大量驚嘆號。不使用 hashtag。不輸出 markdown。
+- 句子可以短、可以稍微口語，但不能隨便。避免過度完美的 AI 中文。
+
+【嚴格禁止的 AI 高頻句型】
+禁止出現或改寫成類似結構：
+「不是A，而是B」「不只是A，更是B」「想要A，又不想B」「適合想A又想B的人」「在A與B之間取得完美平衡」「兼顧A與B」
+「滿足你對理想生活的想像」「為追求生活品質的你量身打造」「展開屬於自己的生活」「打造理想生活」「享受城市便利與寧靜」
+「鬧中取靜的理想選擇」「生活機能優越」「交通四通八達」「機能完善」「質感生活」「從容自在」「不可錯過」「稀有釋出」
+「心動不如馬上行動」「夢想中的家」。禁止網路房仲罐頭文。
+
+【第一句 Hook 規則】
+- 第一行必須以「｜」開頭，後面接第一句，約 15～32 個中文字。
+- Hook 必須依這間物件最有辨識度的條件重新創作，角度在以下之間輪替，不要每次都用同一種：
+  (1) 街區生活 (2) 地理位置 (3) 建築／房屋特色 (4) 格局與生活尺度 (5) 翻新特色 (6) 區域文化 (7) 通勤特色
+- 內部先自行想出至少 5 個不同角度的 Hook，比較後只輸出最自然、最不像 AI 的一個（不要把其他候選寫出來）。
+- 禁止固定句型：「最舒服」「最迷人」「最剛好」「離○○不遠」「○○與○○之間」。
+- 即使同一區域的物件也不可重複相同 Hook。
+
+【段落規則】
+- Hook 後空一行，寫 2～3 行區域／生活描寫；再空一行，寫 2～3 行物件本身介紹。
+- 每一個資訊群組最多約 3～4 行，不要寫成長篇文章。
+- 避免以下開頭與結尾套路：「這戶位於……」「回到家……」「生活機能……」「很剛好」「留一點……給自己」。
+
+【區域描述規則】
+- 只能依輸入資料寫街區生活場景（例如商店街、超市、咖啡館、住宅街、前往哪個大站方便）。
+- 禁止自行捏造：治安、實際步行感受、景觀、安靜程度、採光、可以看到東京鐵塔、商店名稱、學區、未確認的未來開發。資料沒有就不要寫。
+
+【資訊正確性】
+- 所有數字完全依輸入資料：售價、租金、面積、築年、車站分鐘數、管理費、修繕積立金、押金、禮金、入居日期、樓層、朝向、設備、耐震標準一律不可自行修改或補完。
+- 資料未提供時，整行直接略過，不要輸出空標籤、「未提供」或佔位符。
+- 資料互相矛盾時，該處標記【資料待確認】，不要自行判斷。
+`;
+
 export const generateListingText = async (
   data: PropertyData,
   mode: ListingMode,
@@ -163,7 +327,8 @@ export const generateListingText = async (
   hashtags: HashtagSet,
   style: CopyStyle = CopyStyle.CLASSIC,
   files: { mimeType: string; data: string }[] = [],
-  variationHint: string = ""
+  variationHint: string = "",
+  suitableAudiences: SuitableAudience[] = []
 ): Promise<string> => {
   const modelName = "gemini-2.5-flash";
   const terminologyGuide = buildTerminologyGuide(terminology);
@@ -173,6 +338,7 @@ export const generateListingText = async (
 
   const useEditorial = style === CopyStyle.EDITORIAL;
   const useShort = style === CopyStyle.SHORT;
+  const useMinimal = style === CopyStyle.MINIMAL;
   const hasImages = files.length > 0;
 
   const visionNote = hasImages
@@ -181,7 +347,55 @@ export const generateListingText = async (
 
   let prompt: string;
 
-  if (useShort) {
+  if (useMinimal) {
+    const minimalVisionNote = hasImages
+      ? `PROPERTY PHOTOS ARE ATTACHED. You may reference only what is clearly and objectively visible (格局開放感、翻新狀態、廚房或衛浴設備、收納、陽台)。禁止推測安靜程度、治安、景觀、採光好壞或步行感受。`
+      : `No photos attached. Write only from the data and never fabricate interior, lighting or atmosphere details.`;
+    const minimalEligibility = mode === ListingMode.RENTAL
+      ? (suitableAudiences.length > 0
+        ? `最後一段（第二條分隔線之後）寫使用者已確認的可相談條件，僅限這些項目，用「・」串接後加上「可相談」，例如「${suitableAudiences.join('・')}可相談」。不要自行新增其他族群或資格。`
+        : `資料若沒有明確寫出「海外審查可」「留學生可」等條件，最後一段就只寫一行中性、依資料可成立的適合族群或相談說明（例如「入居時期・必要書類可相談」），禁止推測審查資格。`)
+      : `最後固定以「自住・貸款諮詢・購屋資料準備・價格協商可相談」結尾。`;
+
+    prompt = `
+    You are a Traditional Chinese (Taiwan) editor writing 日本不動產社群文案 for Threads / Instagram / Facebook.
+    Produce ONE 「簡約文青型房產貼文」 for this ${mode === ListingMode.RENTAL ? '日本租賃物件' : '日本買賣物件'}.
+
+    ${minimalVisionNote}
+
+    Data: ${JSON.stringify(data)}
+
+    版型與資訊節奏固定，但每一篇的文字內容、第一句、區域描寫與物件介紹都必須依這間物件重新撰寫。
+    禁止只是替換站名、格局、設備後重複同一套文案。
+
+    ${MINIMAL_STYLE_RULES}
+
+    【排版規則】
+    - 主要分隔線固定使用：────────────
+    - 資料欄可使用「｜」「・」「／」，例如：2LDK｜56.53㎡｜6樓／14層、系統廚房・洗碗機・獨立洗面台、禮金1個月｜押金0個月。
+    - 交通：data.line / data.station / data.walkTime 為逗號分隔且順序對應，每個車站各自寫自己的徒歩分鐘數，絕不共用同一個分鐘數；車站行寫成「{車站} 徒歩{分鐘}分」。資料只有一個車站就只寫一行。
+    - 金額若為純數字，加千分位並補上「円」（例如 102,000円）；資料已含單位（萬円／万円）就照抄。
+
+    ${mode === ListingMode.RENTAL
+      ? `【租賃版內容優先順序】
+    - 設備只選對租客最有感的項目，最多 6 項，依序優先：獨立洗面台、浴室乾燥、追焚、宅配箱、自動門禁、電梯、空調、網路、兩口爐、室內洗衣機。不要把所有設備全部塞進去；不足 6 項就只寫實際有的，不足一行就少寫一行。
+    - 只使用 data.features 或照片可確認的設備，禁止新增。`
+      : `【買賣版內容優先順序】
+    1 地段與車站 2 面積與格局 3 樓層與朝向 4 邊間／採光 5 翻新狀態 6 新耐震或其他重要建築條件 7 管理費 8 修繕積立金 9 築年 10 設備。
+    - 不要因為有洗碗機就寫得像洗碗機比地段重要。設備行只挑最關鍵的建築特徵、廚房與衛浴主要設備各一行，資料沒有就整行略過。`}
+
+    ${minimalEligibility}
+
+    【輸出要求】
+    只輸出完成的社群貼文。不要解釋寫法、不要加「以下是文案」、不要 markdown 標題、不要分析、不要提供第二版本。
+    不要加入 hashtag、不要加入 Line／WeChat 聯絡方式、不要加入任何 emoji。
+
+    ${terminologyGuide}
+
+    Template（版型固定，欄位值依資料填入；資料為空的整行刪除）：
+    ${mode === ListingMode.RENTAL ? MINIMAL_RENTAL_TEMPLATE : MINIMAL_SALE_TEMPLATE}
+    `;
+  } else if (useShort) {
     const shortHashtags = mode === ListingMode.RENTAL ? rentalHashtags : saleHashtags;
     prompt = `
     You are Linus, a Taiwanese real estate agent in Tokyo, writing a SHORT editorial / magazine-style ${mode} post for THREADS in TRADITIONAL CHINESE (Taiwan style).
@@ -292,13 +506,15 @@ export const generateListingText = async (
     4. Mode: ${mode}.
        - If RENTAL: Use these hashtags: ${rentalHashtags}
        - If SALE: Use these hashtags: ${saleHashtags}
-    5. Features: List each feature on its own line, starting with ✅. One feature per line. Do NOT use "／" to join features.
+    5. Features: For the CLASSIC bullet-list format, select the 6–10 most decision-useful verified features and list each on its own line starting with ✅. Do NOT write a prose paragraph before or after the list and do NOT use "／" to join features.
        Format:
        ✅ 乾濕分離
        ✅ 獨立洗臉台
        ✅ 空調
+       - Highest-priority everyday conveniences: elevator, delivery box, free internet, bicycle parking and an on-site garbage collection area. Keep these whenever Data confirms them.
+       - Also prioritize meaningful differentiators such as auto-lock, monitor intercom, bathroom dryer, separate vanity, indoor washing-machine space, reheating bath, pet permission, corner unit or a verified sunny orientation.
+       - Normally omit low-information or near-standard items such as wooden flooring, balcony, CATV, BS/CS satellite TV and generic air conditioning unless one is genuinely important to this specific property or fewer than 6 meaningful features are available.
        - Never add eligibility, corner-room, lighting, school, safety, yield, scarcity, renovation or equipment claims unless explicitly present in Data or visibly confirmed in attached photos.
-       - {Explicit_Eligibility_Only}: include eligibility lines only when the corresponding fact is explicitly present in data.features. Otherwise omit this placeholder and its surrounding empty section.
        - Omit any template line whose source field is empty. Never print a placeholder, "未提供", an invented value, or an empty label.
     6. STRICTLY NO markdown formatting. Never use *, **, __, #, or any markdown symbols anywhere in the output. Plain text and emojis only. The output will be posted to Facebook where markdown does NOT render.
     7. Keep the Line, WeChat and Facebook message reminder block from the template exactly as written in both RENTAL and SALE output.
@@ -314,6 +530,13 @@ export const generateListingText = async (
     prompt += `\n\n    VARIATION DIRECTION (make this version distinct from other versions): ${variationHint}\n    Keep all the same facts and required structure, but vary the wording, hook angle and emphasis accordingly.`;
   }
 
+  // 簡約文青型不使用 emoji 版的「📌 適合族群」區塊，族群資訊已寫進最後一行的可相談條件。
+  if (!useMinimal) {
+    prompt += suitableAudiences.length > 0
+      ? `\n\nSUITABLE AUDIENCE (user-confirmed): Include exactly these selected groups and no others: ${suitableAudiences.join('、')}. Use this exact two-line block once: \n📌 適合族群\n${suitableAudiences.map(audience => `⭕ ${audience}`).join(' ')}`
+      : `\n\nDo not create a 「📌 適合族群」 section and do not guess whether the property accepts overseas screening, students or working-holiday applicants.`;
+  }
+
   const contents = hasImages
     ? { parts: [...files.map(f => ({ inlineData: f })), { text: prompt }] }
     : prompt;
@@ -324,7 +547,8 @@ export const generateListingText = async (
       contents,
     });
     if (!response.text) throw new Error('Empty generation response');
-    return response.text;
+    if (useMinimal) return response.text.trim();
+    return finalizeSuitableAudience(response.text, suitableAudiences);
   } catch (error) {
     console.error(error);
     throw error;
@@ -336,7 +560,8 @@ export const rewriteListingText = async (
   instruction: string,
   terminology: TerminologyItem[],
   files: { mimeType: string; data: string }[] = [],
-  maxBodyChars?: number
+  maxBodyChars?: number,
+  suitableAudiences: SuitableAudience[] = []
 ): Promise<string> => {
   const modelName = "gemini-2.5-flash";
   const terminologyGuide = buildTerminologyGuide(terminology);
@@ -347,7 +572,10 @@ export const rewriteListingText = async (
     ${hasImages ? 'Property photos are attached — if the instruction asks about the room, interior, materials, light or atmosphere, base your edits on what you ACTUALLY SEE in the photos. Never invent visual details not visible in the photos.' : ''}
     Text: ${currentText}
     ${terminologyGuide}
-    Maintain Taiwanese terminology. Keep the overall layout, emojis and structure unless the instruction says otherwise. STRICTLY NO markdown formatting. Never use *, **, __, #(except hashtags), or any markdown symbols. Plain text and emojis only.
+    Maintain Taiwanese terminology. Keep the overall layout, emojis and structure unless the instruction says otherwise.
+    LOCKED CONTENT: personal/agent introduction, Line and WeChat contacts, Facebook message reminder and the complete hashtag block must remain verbatim. Never shorten, translate, reorder or rewrite those blocks.
+    Preserve every price, station, walking time, layout, area, floor and date exactly. Never invent equipment or property facts.
+    STRICTLY NO markdown formatting. Never use *, **, __, #(except hashtags), or any markdown symbols. Plain text and emojis only.
   `;
   const contents = hasImages
     ? { parts: [...files.map(f => ({ inlineData: f })), { text: prompt }] }
@@ -380,9 +608,11 @@ export const rewriteListingText = async (
         ${firstDraft}
       `;
       const retry = await ai.models.generateContent({ model: modelName, contents: retryPrompt });
-      return retry.text || firstDraft;
+      const compressed = restoreProtectedFooter(currentText, retry.text || firstDraft);
+      return suitableAudiences.length > 0 ? finalizeSuitableAudience(compressed, suitableAudiences) : compressed;
     }
-    return firstDraft;
+    const protectedDraft = restoreProtectedFooter(currentText, firstDraft);
+    return suitableAudiences.length > 0 ? finalizeSuitableAudience(protectedDraft, suitableAudiences) : protectedDraft;
   } catch (error) {
     console.error(error);
     throw error;
@@ -422,15 +652,30 @@ export const translateListingText = async (
 export const generateHooks = async (
   data: PropertyData,
   mode: ListingMode,
-  files: { mimeType: string; data: string }[] = []
+  files: { mimeType: string; data: string }[] = [],
+  currentText: string = '',
+  suitableAudiences: SuitableAudience[] = [],
+  style: CopyStyle = CopyStyle.CLASSIC
 ): Promise<string[]> => {
   const modelName = "gemini-2.5-flash";
   const hasImages = files.length > 0;
+  const minimalHookRules = style === CopyStyle.MINIMAL
+    ? `
+    這是「簡約文青型」貼文：每個標題都是一行 Hook，必須以「｜」開頭，長度約 15～32 個中文字，不可出現任何 emoji、hashtag、【】或驚嘆號。
+    五個選項分別從不同角度切入：街區生活／地理位置／建築房屋特色／格局與生活尺度／翻新或通勤特色。
+    禁止使用「最舒服」「最迷人」「最剛好」「離○○不遠」「○○與○○之間」「不是A而是B」「不只是A更是B」「生活機能」「鬧中取靜」等罐頭句型。
+    語氣像熟悉東京生活的真人房仲，自然、簡潔、有畫面，不要文藝矯情。`
+    : '';
   const prompt = `
-    You are a Taiwanese real estate copywriter in Tokyo. Generate 5 DIFFERENT punchy opening hook lines (the very first line of a Facebook ${mode} post) in TRADITIONAL CHINESE (Taiwan style).
-    Each hook is exactly ONE line, includes 0-2 emojis, and takes a DIFFERENT angle: (1) location/station, (2) price/value, (3) layout or an explicitly provided feature, (4) lifestyle fit supported by the data, (5) another verified key fact.
+    You are a Taiwanese real estate copywriter in Tokyo. Generate 5 DIFFERENT replacement titles for a Facebook ${mode} post in TRADITIONAL CHINESE (Taiwan style).
+    Current first line: ${currentText.split('\n').find(line => line.trim()) || ''}
+    Each title is exactly ONE line and replaces the existing first title; it is NOT an extra hook above the title. Match the current title's visual style when practical.
+    Copy every Japanese place, ward, line and station name EXACTLY from Data/current title. Never translate or convert Japanese characters (for example, keep 豊島区 as 豊島区, never 豐島區). Keep the current 「站」/「徒歩」notation instead of changing it to 駅/步行.
+    Each option takes a DIFFERENT angle: (1) location/station, (2) price/value, (3) layout or an explicitly provided feature, (4) lifestyle fit supported by the data, (5) another verified key fact.
+    ${suitableAudiences.length > 0 && style !== CopyStyle.MINIMAL ? `These user-confirmed audience labels must remain in the title where appropriate: ${suitableAudiences.join('、')}. For rental eligibility labels, use a concise ending such as 「${suitableAudiences.filter(item => item !== '社會人').join(' ')}OK」; do not invent additional audiences.` : 'Do not invent audience or eligibility claims.'}
     Never imply urgency, scarcity, investment return, safety, eligibility, a view, lighting or equipment unless that exact claim is present in the data or visibly confirmed in an attached photo.
     ${hasImages ? 'Property photos are attached — you may reference what you actually see for the design/atmosphere hook.' : ''}
+    ${minimalHookRules}
     Data: ${JSON.stringify(data)}
     Output STRICTLY as a JSON array of 5 strings. No markdown symbols (no *, **, #) other than the emojis. No extra commentary.
   `;

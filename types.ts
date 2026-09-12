@@ -8,6 +8,7 @@ export enum CopyStyle {
   CLASSIC = 'CLASSIC',     // 經典條列式（原本的緊湊模板）
   EDITORIAL = 'EDITORIAL', // 編輯雜誌風（看圖描述、敘事段落）
   SHORT = 'SHORT',         // 限動短版（IG/Threads 精簡）
+  MINIMAL = 'MINIMAL',     // 簡約文青型（無 emoji、｜Hook、──────────── 分隔線）
 }
 
 export interface PropertyData {
@@ -48,3 +49,5 @@ export interface HashtagSet {
   rental: string;
   sale: string;
 }
+
+export type SuitableAudience = '海外審查' | '社會人' | '留學生' | '打工度假';

@@ -1031,7 +1031,8 @@ const App = () => {
             )}
 
             {/* Text Area */}
-            <div className="flex-1 overflow-y-auto p-6 relative min-h-[300px]">
+            {/* 顯示文案時只讓 textarea 自己捲動，外層不捲，避免出現兩層捲軸 */}
+            <div className={`flex-1 min-h-[300px] p-6 relative flex flex-col ${generatedText && variants.length === 0 ? 'overflow-hidden' : 'overflow-y-auto'}`}>
               {isRewriting && (
                 <div className="absolute inset-0 bg-white/60 backdrop-blur-[1px] flex items-center justify-center z-20">
                   <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
@@ -1062,7 +1063,7 @@ const App = () => {
                 <textarea
                   value={activeText}
                   onChange={(e) => updateActiveText(e.target.value)}
-                  className="w-full h-full min-h-[400px] bg-transparent border-none outline-none resize-none text-[14px] leading-relaxed text-[#333336] whitespace-pre-wrap"
+                  className="w-full flex-1 min-h-[400px] lg:min-h-0 bg-transparent border-none outline-none resize-none text-[14px] leading-relaxed text-[#333336] whitespace-pre-wrap"
                 />
               ) : (
                 <div className="h-full flex flex-col items-center justify-center text-center text-gray-400 py-20">

@@ -269,6 +269,20 @@ const runXiaohongshuCheck = (version: XiaohongshuVersion, address: string): PreP
 
 type LanguageVersion = 'ZH' | TranslateLang | 'XHS' | 'THREADS' | 'IG';
 
+// 每個風格／版型各一份文案：編輯紀錄、翻譯與平台版本跟著它走，切換時互不覆蓋。
+// stamp 記錄用第幾次「生成」的資料寫的；比目前的生成次數舊，就代表資料已更新、這份過期了。
+interface VersionBundle {
+  history: string[];
+  index: number;
+  translated: Partial<Record<TranslateLang, string>>;
+  xhs: XiaohongshuVersion | null;
+  platforms: Partial<Record<'THREADS' | 'IG', string>>;
+  stamp: number;
+  error?: string;
+}
+
+const EMPTY_BUNDLE: VersionBundle = { history: [], index: -1, translated: {}, xhs: null, platforms: {}, stamp: 0 };
+
 const App = () => {
   // --- Core State ---
   const [mode, setMode] = useState<ListingMode>(ListingMode.RENTAL);
@@ -320,6 +334,13 @@ const App = () => {
   const [selectionPrompt, setSelectionPrompt] = useState('');
   const [showSaved, setShowSaved] = useState(false);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const [bundles, setBundles] = useState<Record<string, VersionBundle>>({});
+  const bundlesRef = useRef(bundles);
+  bundlesRef.current = bundles;
+  const [generatingKeys, setGeneratingKeys] = useState<string[]>([]);
+  const [genStamps, setGenStamps] = useState<{ LISTING: number; POST: number }>({ LISTING: 0, POST: 0 });
+  const activeKeyRef = useRef('');
+  const isPostMode = appMode === 'POST';
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const [generateCount, setGenerateCount] = useState<number>(1);
   const [variants, setVariants] = useState<string[]>([]);
@@ -479,6 +500,7 @@ const App = () => {
   };
 
   const loadSavedListing = (listing: SavedListing) => {
+    setBundles(prev => (generatedText ? { ...prev, [activeKey]: { ...(prev[activeKey] ?? EMPTY_BUNDLE), ...stashCurrent() } } : prev));
     setMode(listing.mode);
     setAppMode(listing.kind === 'POST' ? 'POST' : 'LISTING');
     setShowSaved(false);
@@ -538,58 +560,60 @@ const App = () => {
     }
   };
 
-  // --- Handlers: Generation & Rewrite ---
-  const handleGenerateText = async () => {
-    setIsGenerating(true);
-    setVariants([]);
-    setTranslatedVersions({});
-    setXhsVersion(null);
-    setPlatformVersions({});
+  // --- Handlers: Generation ---
+  // 每個風格（黑白版型細分到每個子版型、一般貼文分到每個版型）各存一份文案：
+  // 生成只寫目前這一份；切到還沒寫過、或資料更新後過期的那一份，就自動生成。
+  const keyFor = (target: { style?: CopyStyle; format?: PostFormat; template?: string }) =>
+    target.format
+      ? `P:${target.format}`
+      : target.style === CopyStyle.TEMPLATE ? `S:TEMPLATE:${target.template ?? templateId}` : `S:${target.style}`;
+  const activeKey = isPostMode ? keyFor({ format: postFormat }) : keyFor({ style: copyStyle });
+  activeKeyRef.current = activeKey;
+  const scope = (key: string) => (key.startsWith('P:') ? 'POST' : 'LISTING');
+
+  const stashCurrent = (): Partial<VersionBundle> => ({
+    history: textHistory, index: historyIndex, translated: translatedVersions, xhs: xhsVersion, platforms: platformVersions,
+  });
+
+  const loadBundle = (bundle?: VersionBundle) => {
+    setTextHistory(bundle?.history ?? []);
+    setHistoryIndex(bundle?.index ?? -1);
+    setGeneratedText(bundle && bundle.index >= 0 ? bundle.history[bundle.index] : '');
+    setTranslatedVersions(bundle?.translated ?? {});
+    setXhsVersion(bundle?.xhs ?? null);
+    setPlatformVersions(bundle?.platforms ?? {});
     setActiveLanguage('ZH');
-    const resolvedMode = inferListingMode(propertyData, mode);
-    if (resolvedMode !== mode) {
-      setMode(resolvedMode);
-      setModeDetectionNotice(`生成前已修正為「${resolvedMode === ListingMode.SALE ? '買賣' : '租賃'}」物件`);
-    }
-    try {
-      const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
-      const audiencesForGeneration = resolvedMode === ListingMode.RENTAL ? suitableAudiences : [];
-      if (generateCount > 1) {
-        const results = await withTimeout(
-          Promise.all(
-            Array.from({ length: generateCount }, (_, i) =>
-              generateListingText(propertyData, resolvedMode, terminology, hashtags, copyStyle, imageParts, VARIATION_HINTS[i] || "", audiencesForGeneration, templateId, templateEmoji, tone)
-            )
-          ),
-          90_000,
-          '文案生成逾時'
-        );
-        setVariants(results);
-      } else {
-        const text = await withTimeout(
-          generateListingText(propertyData, resolvedMode, terminology, hashtags, copyStyle, imageParts, "", audiencesForGeneration, templateId, templateEmoji, tone),
-          90_000,
-          '文案生成逾時'
-        );
-        pushToHistory(text, true);
-        adaptPlatforms(text, resolvedMode);
-      }
-    } catch (error) {
-      console.error('Generation failed', error);
-      alert('文案生成失敗，原有內容沒有被修改，請稍後重試。');
-    } finally {
-      setIsGenerating(false);
-    }
+    setHookOptions([]);
+    setCheckResults(null);
+    setSelection(null);
+    setSuggestion(null);
+    setVariants([]);
   };
 
-  const selectVariant = (text: string) => {
-    setVariants([]);
-    pushToHistory(text, true);
-    adaptPlatforms(text, appMode === 'POST' ? 'POST' : mode);
+  // 非同步結果寫回它所屬的那一份；那一份正在畫面上時，同步更新畫面。
+  const applyToKey = (key: string, patch: { text?: string; reset?: boolean; xhs?: XiaohongshuVersion; threads?: string; error?: string | null; stamp?: number }) => {
+    if (key === activeKeyRef.current) {
+      if (patch.text !== undefined) pushToHistory(patch.text, !!patch.reset);
+      if (patch.xhs) setXhsVersion(patch.xhs);
+      if (patch.threads) setPlatformVersions(prev => ({ ...prev, THREADS: patch.threads }));
+    }
+    setBundles(prev => {
+      const current: VersionBundle = prev[key] ?? EMPTY_BUNDLE;
+      const next: VersionBundle = { ...current };
+      if (patch.text !== undefined) {
+        const history = patch.reset ? [patch.text] : [...current.history.slice(0, current.index + 1), patch.text];
+        Object.assign(next, { history, index: history.length - 1, translated: {}, xhs: null, platforms: {} });
+      }
+      if (patch.xhs) next.xhs = patch.xhs;
+      if (patch.threads) next.platforms = { ...next.platforms, THREADS: patch.threads };
+      if (patch.error !== undefined) next.error = patch.error ?? undefined;
+      if (patch.stamp !== undefined) next.stamp = patch.stamp;
+      return { ...prev, [key]: next };
+    });
   };
 
   // 生成後依選的平台調整：Threads 超過 500 字就另外縮一版，小紅書另外產生；其他平台沿用主文。
-  const adaptPlatforms = async (main: string, xhsMode: ListingMode | 'POST') => {
+  const adaptPlatforms = async (main: string, xhsMode: ListingMode | 'POST', key: string) => {
     const needsThreads = targetPlatforms.includes('THREADS') && splitThread(main).some(post => countChars(post) > 500);
     const needsXhs = targetPlatforms.includes('XHS');
     if (!needsThreads && !needsXhs) return;
@@ -600,11 +624,11 @@ const App = () => {
           rewriteListingText(main, 'Threads 每則上限 500 字：把全文縮到 450 字以內。保留價格、車站與分鐘數、格局面積與最重要的 3 個設備，刪掉次要描述與重複的服務介紹，版型符號保持不變。', terminology, [], 450),
           60_000, 'Threads 版產生逾時'
         );
-        setPlatformVersions(prev => ({ ...prev, THREADS: threads }));
+        applyToKey(key, { threads });
       }
       if (needsXhs) {
-        const version = await withTimeout(generateXiaohongshuVersion(main, propertyData, xhsMode), 90_000, '小紅書版產生逾時');
-        setXhsVersion(version);
+        const xhs = await withTimeout(generateXiaohongshuVersion(main, propertyData, xhsMode), 90_000, '小紅書版產生逾時');
+        applyToKey(key, { xhs });
       }
     } catch (error) {
       console.error('Platform adaptation failed', error);
@@ -614,28 +638,71 @@ const App = () => {
     }
   };
 
-  // --- 一般貼文 ---
-  const handleGeneratePost = async () => {
-    if (!postTopic.trim()) {
+  // 生成一份：target 指定風格或貼文版型，不依賴畫面目前停在哪裡。
+  const generateForKey = async (target: { style?: CopyStyle; format?: PostFormat; template?: string }, options: { count?: number; stamp: number }) => {
+    const key = keyFor(target);
+    const isPostTarget = !!target.format;
+    if (isPostTarget && !postTopic.trim()) {
       alert('先寫下這篇想說什麼。');
       return;
     }
-    setIsGenerating(true);
-    setVariants([]);
-    try {
-      const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
-      const text = await withTimeout(
-        generateSocialPost({ topic: postTopic, kind: postKind, format: postFormat, tone, materials: postMaterials, samples: useSamples ? mySamples : '', files: imageParts }),
-        90_000, '貼文生成逾時'
-      );
-      pushToHistory(text, true);
-      adaptPlatforms(text, 'POST');
-    } catch (error) {
-      console.error('Post generation failed', error);
-      alert('貼文生成失敗，請稍後重試。');
-    } finally {
-      setIsGenerating(false);
+    const listingMode = isPostTarget ? mode : inferListingMode(propertyData, mode);
+    if (!isPostTarget && listingMode !== mode) {
+      setMode(listingMode);
+      setModeDetectionNotice(`生成前已修正為「${listingMode === ListingMode.SALE ? '買賣' : '租賃'}」物件`);
     }
+    const count = options.count ?? 1;
+    const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
+    const audiences = listingMode === ListingMode.RENTAL ? suitableAudiences : [];
+    const writeOne = (hint: string) => isPostTarget
+      ? generateSocialPost({ topic: postTopic, kind: postKind, format: target.format!, tone, materials: postMaterials, samples: useSamples ? mySamples : '', files: imageParts })
+      : generateListingText(propertyData, listingMode, terminology, hashtags, target.style!, imageParts, hint, audiences, target.template ?? templateId, templateEmoji, tone);
+
+    setGeneratingKeys(prev => [...new Set([...prev, key])]);
+    try {
+      const hadText = (bundlesRef.current[key]?.history.length ?? 0) > 0 || (key === activeKeyRef.current && !!generatedText);
+      if (count > 1) {
+        const results = await withTimeout(Promise.all(Array.from({ length: count }, (_, i) => writeOne(VARIATION_HINTS[i] || ''))), 90_000, '文案生成逾時');
+        applyToKey(key, { error: null, stamp: options.stamp });
+        if (key === activeKeyRef.current) setVariants(results);
+        return;
+      }
+      const text = await withTimeout(writeOne(''), 90_000, '文案生成逾時');
+      applyToKey(key, { text, reset: !hadText, error: null, stamp: options.stamp });
+      adaptPlatforms(text, isPostTarget ? 'POST' : listingMode, key);
+    } catch (error) {
+      console.error('Generation failed', error);
+      applyToKey(key, { error: '這個版本產生失敗，可以按「重試」。', stamp: options.stamp });
+    } finally {
+      setGeneratingKeys(prev => prev.filter(k => k !== key));
+    }
+  };
+
+  // 「生成／重新生成」：只寫目前這一份；同一模式的其他份標成過期，切過去時用新資料重寫。
+  const handleGenerate = () => {
+    const stamp = genStamps[isPostMode ? 'POST' : 'LISTING'] + 1;
+    setGenStamps(prev => ({ ...prev, [isPostMode ? 'POST' : 'LISTING']: stamp }));
+    generateForKey(isPostMode ? { format: postFormat } : { style: copyStyle }, { count: isPostMode ? 1 : generateCount, stamp });
+  };
+
+  // 切換風格、版型或模式：先存好目前這一份，再載入目標；目標沒寫過或已過期就自動生成。
+  const switchTo = (target: { style?: CopyStyle; format?: PostFormat; template?: string }, commit: () => void) => {
+    const nextKey = keyFor(target);
+    if (nextKey === activeKey) return;
+    const stashed = stashCurrent();
+    setBundles(prev => (prev[activeKey] || generatedText ? { ...prev, [activeKey]: { ...(prev[activeKey] ?? EMPTY_BUNDLE), ...stashed } } : prev));
+    const bundle = bundles[nextKey];
+    loadBundle(bundle);
+    commit();
+    const stamp = genStamps[scope(nextKey)];
+    const stale = !bundle || bundle.stamp < stamp;
+    if (stamp > 0 && stale && !generatingKeys.includes(nextKey)) generateForKey(target, { stamp });
+  };
+
+  const selectVariant = (text: string) => {
+    setVariants([]);
+    applyToKey(activeKey, { text, reset: !generatedText });
+    adaptPlatforms(text, isPostMode ? 'POST' : mode, activeKey);
   };
 
   // --- 選取文字改寫 ---
@@ -864,15 +931,38 @@ const App = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // 租賃↔買賣：物件資料與文案都換了，清空物件文案；一般貼文↔物件：各自保存，切回來還在。
   const switchToListing = (next: ListingMode) => {
-    if (appMode === 'LISTING' && next !== mode) {
+    if (appMode === 'LISTING' && next === mode) return;
+    if (appMode === 'LISTING') {
       setPropertyData(INITIAL_PROPERTY_DATA);
       setModeDetectionNotice('');
+      setBundles(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => !key.startsWith('S:'))));
+      setGenStamps(prev => ({ ...prev, LISTING: 0 }));
+      loadBundle(undefined);
+      setMode(next);
+      return;
     }
-    setAppMode('LISTING');
-    setMode(next);
-    setVariants([]);
+    switchTo({ style: copyStyle }, () => { setAppMode('LISTING'); setMode(next); });
   };
+
+  // 分頁狀態：生成中、資料已更新（過期）、已有文案
+  const statusOf = (key: string) => {
+    if (generatingKeys.includes(key)) return 'generating';
+    const bundle = key === activeKey ? { ...(bundles[key] ?? EMPTY_BUNDLE), history: generatedText ? [generatedText] : [] } : bundles[key];
+    if (!bundle || bundle.history.length === 0) return 'none';
+    return bundle.stamp < genStamps[scope(key)] ? 'stale' : 'ready';
+  };
+  const statusMark = (key: string) => {
+    const status = statusOf(key);
+    if (status === 'generating') return <Loader2 className="w-3 h-3 animate-spin inline-block ml-1.5 align-[-1px]" aria-label="生成中" />;
+    if (status === 'stale') return <span className="ld-dot wn ml-1.5" title="資料已更新，切過去會自動重寫" />;
+    if (status === 'ready') return <span className="ld-dot ok ml-1.5" title="已有文案" />;
+    return null;
+  };
+  const activeGenerating = generatingKeys.includes(activeKey);
+  const activeBundle = bundles[activeKey];
+  const retryCurrent = () => generateForKey(isPost ? { format: postFormat } : { style: copyStyle }, { stamp: genStamps[isPost ? 'POST' : 'LISTING'] });
 
   const togglePlatform = (id: PlatformId) =>
     setTargetPlatforms(prev => (prev.includes(id) ? (prev.length > 1 ? prev.filter(p => p !== id) : prev) : [...prev, id]));
@@ -970,7 +1060,7 @@ const App = () => {
           <div className="ld-mode" role="group" aria-label="文案類型">
             <button aria-pressed={!isPost && isRental} onClick={() => switchToListing(ListingMode.RENTAL)}>租賃</button>
             <button aria-pressed={!isPost && !isRental} onClick={() => switchToListing(ListingMode.SALE)}>買賣</button>
-            <button aria-pressed={isPost} onClick={() => { setAppMode('POST'); setVariants([]); }}>一般貼文</button>
+            <button aria-pressed={isPost} onClick={() => switchTo({ format: postFormat }, () => setAppMode('POST'))}>一般貼文</button>
           </div>
           <div className="ld-actions">
             <button className="ld-btn" onClick={() => { setShowSaved(s => !s); setShowSettings(false); }} aria-expanded={showSaved}>
@@ -1140,8 +1230,8 @@ const App = () => {
                   </div>
                 </div>
               )}
-              <button className="ld-primary" onClick={isPost ? handleGeneratePost : handleGenerateText} disabled={isGenerating}>
-                {isGenerating ? <><Loader2 className="w-4 h-4 animate-spin" /> 生成中</> : <><Wand2 className="w-4 h-4" /> {generatedText ? '重新生成' : '生成'}</>}
+              <button className="ld-primary" onClick={handleGenerate} disabled={activeGenerating}>
+                {activeGenerating ? <><Loader2 className="w-4 h-4 animate-spin" /> 生成中</> : <><Wand2 className="w-4 h-4" /> {generatedText ? '重新生成' : '生成'}</>}
               </button>
             </div>
           </aside>
@@ -1151,10 +1241,10 @@ const App = () => {
             <div className="ld-switch" role="group" aria-label={isPost ? '貼文版型' : '文案風格'}>
               {isPost
                 ? (Object.keys(POST_FORMAT_LABELS) as PostFormat[]).map(format => (
-                    <button key={format} aria-pressed={postFormat === format} onClick={() => setPostFormat(format)}>{POST_FORMAT_LABELS[format]}</button>
+                    <button key={format} aria-pressed={postFormat === format} onClick={() => switchTo({ format }, () => setPostFormat(format))}>{POST_FORMAT_LABELS[format]}{statusMark(keyFor({ format }))}</button>
                   ))
                 : styleOptions.map(opt => (
-                    <button key={opt.v} aria-pressed={copyStyle === opt.v} onClick={() => setCopyStyle(opt.v)} title={opt.hint}>{opt.label}</button>
+                    <button key={opt.v} aria-pressed={copyStyle === opt.v} onClick={() => switchTo({ style: opt.v }, () => setCopyStyle(opt.v))}>{opt.label}{statusMark(keyFor({ style: opt.v }))}</button>
                   ))}
             </div>
 
@@ -1182,7 +1272,7 @@ const App = () => {
                   <input type="checkbox" checked={templateEmoji} onChange={(e) => setTemplateEmoji(e.target.checked)} className="accent-[var(--g)]" /> 少量 emoji
                 </label>
                 <span>版型</span>
-                {COPY_TEMPLATES.map(t => <button key={t.id} className="ld-chip" aria-pressed={templateId === t.id} onClick={() => setTemplateId(t.id)} title={t.description}>{t.name}</button>)}
+                {COPY_TEMPLATES.map(t => <button key={t.id} className="ld-chip" aria-pressed={templateId === t.id} onClick={() => switchTo({ style: CopyStyle.TEMPLATE, template: t.id }, () => setTemplateId(t.id))}>{t.name}{statusMark(keyFor({ style: CopyStyle.TEMPLATE, template: t.id }))}</button>)}
               </div>
             )}
 
@@ -1255,6 +1345,7 @@ const App = () => {
                   <div className="ld-sheet">
                     <span className="ld-tag">{versionTabs.find(([lang]) => lang === activeLanguage)?.[1] || '主文'}{activeLanguage === 'XHS' ? '・第一行貼到標題欄' : ''}</span>
                     {isRewriting && <div className="absolute inset-0 bg-white/70 flex items-center justify-center z-10"><Loader2 className="w-6 h-6 animate-spin text-[var(--g)]" /></div>}
+                    {activeGenerating && <p className="ld-notice mb-3 flex items-center gap-2"><Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> 正在用最新資料重寫這個版本，完成後自動換上；舊版本可以按復原找回。</p>}
                     <textarea
                       ref={editorRef}
                       value={activeText}
@@ -1308,12 +1399,14 @@ const App = () => {
                     </div>
                   )}
                 </>
-              ) : isGenerating ? (
-                <div className="ld-empty"><Loader2 className="w-6 h-6 animate-spin mx-auto mb-3 text-[var(--g)]" /><h2>生成中</h2><p>{generateCount > 1 && !isPost ? `正在寫 ${generateCount} 個版本` : '大約需要 10–20 秒'}</p></div>
+              ) : activeGenerating ? (
+                <div className="ld-empty"><Loader2 className="w-6 h-6 animate-spin mx-auto mb-3 text-[var(--g)]" /><h2>生成中</h2><p>{generateCount > 1 && !isPost ? `正在寫 ${generateCount} 個版本` : '大約需要 10–20 秒，可以先切到其他風格看'}</p></div>
+              ) : activeBundle?.error ? (
+                <div className="ld-empty"><h2>這個版本沒有產生成功</h2><p>{activeBundle.error}</p><button className="ld-primary mt-4" onClick={retryCurrent}>重試</button></div>
               ) : !isPost && copyStyle === CopyStyle.TEMPLATE ? (
                 <div className="ld-gallery">
                   {COPY_TEMPLATES.map(t => (
-                    <button key={t.id} aria-pressed={templateId === t.id} onClick={() => setTemplateId(t.id)}>
+                    <button key={t.id} aria-pressed={templateId === t.id} onClick={() => switchTo({ style: CopyStyle.TEMPLATE, template: t.id }, () => setTemplateId(t.id))}>
                       <b>{t.name}</b><small>{t.description}</small>
                       <pre>{renderTemplatePreview(t, isRental)}</pre>
                     </button>

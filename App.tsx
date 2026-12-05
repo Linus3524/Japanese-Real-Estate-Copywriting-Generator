@@ -69,6 +69,7 @@ const LS_KEYS = {
   platforms: 're_platforms',
   samples: 're_my_samples',
   useSamples: 're_use_samples',
+  companyInfo: 're_company_info',
   suitableAudiences: 're_suitable_audiences',
 };
 const loadLS = <T,>(key: string, fallback: T): T => {
@@ -151,86 +152,125 @@ const inferListingMode = (data: PropertyData, currentMode: ListingMode): Listing
   return currentMode;
 };
 
-// 發文前校對：本機純文字檢查，不呼叫 AI（markdown 符號 / emoji 密度 / 文中找不到來源的數字）
-const runPrePublishCheck = (text: string, data: PropertyData, mode: ListingMode, style: CopyStyle, templateEmoji = false): PrePublishIssue[] => {
+// 發文前檢查：本機規則，不呼叫 AI。檢查畫面上正在看的那一版，依平台、語言與模式套用對應規則。
+interface CheckContext {
+  text: string;
+  platform: PlatformId | null; // 日文、英文版沒有對應平台
+  isChinese: boolean;
+  isPost: boolean;
+  data: PropertyData;
+  mode: ListingMode;
+  style: CopyStyle;
+  templateEmoji: boolean;
+  postSource: string; // 一般貼文的主題與素材，數字只能來自這裡
+}
+
+// 數字比對前先拿掉千分位逗號，避免「3,799」與「3799」被當成不同數字；串文編號「1/3」不算。
+// 只看小數與兩位數以上，個位數（1K、2LDK 的 2）太常見，比對沒有意義。
+const numbersOf = (text: string) =>
+  text
+    .replace(/(\d),(?=\d{3})/g, '$1')
+    .replace(/^\s*\d+\s*\/\s*\d+\s*$/gm, '')
+    .match(/\d+\.\d+|\d{2,}/g) || [];
+
+const runPrePublishCheck = ({ text, platform, isChinese, isPost, data, mode, style, templateEmoji, postSource }: CheckContext): PrePublishIssue[] => {
   const issues: PrePublishIssue[] = [];
-  // 簡約文青型與黑白版型本來就不使用 emoji，emoji 相關檢查不適用。
-  const skipEmojiCheck = style === CopyStyle.MINIMAL || style === CopyStyle.TEMPLATE;
 
-  if (mode === ListingMode.SALE && /租金|賃料|敷金|押金|禮金/.test(text)) {
-    issues.push({ level: 'error', message: '目前是買賣物件，但文案出現租金／押金／禮金等租賃用語，請確認文案類型。' });
+  // 1. 平台規則
+  if (platform === 'THREADS') {
+    const posts = splitThread(text);
+    posts.forEach((post, index) => {
+      const length = countChars(post);
+      const label = posts.length > 1 ? `第 ${index + 1} 則` : '貼文';
+      if (length > 500) issues.push({ level: 'error', message: `Threads ${label} ${length} 字，超過 500 字上限會發不出去，請縮短 ${length - 500} 字或拆成串文。` });
+    });
   }
-  if (mode === ListingMode.RENTAL && /售價|販売価格|修繕積立金|買賣公寓/.test(text)) {
-    issues.push({ level: 'error', message: '目前是租賃物件，但文案出現售價／修繕積立金等買賣用語，請確認文案類型。' });
+  if (platform === 'IG') {
+    const length = countChars(text);
+    const tags = (text.match(/#[^\s#]+/g) || []).length;
+    if (length > 2200) issues.push({ level: 'error', message: `IG 說明 ${length.toLocaleString()} 字，超過 2,200 字上限。` });
+    if (tags > 30) issues.push({ level: 'error', message: `IG hashtag 有 ${tags} 個，超過 30 個上限。` });
+  }
+  if ((platform === 'FB' || platform === 'IG') && !isPost) {
+    // 手機版約 125 字後摺疊：重點要在摺疊前出現
+    const head = [...text].slice(0, 125).join('').replace(/[,，\s]/g, '');
+    const station = data.station.split(/[,，、]/)[0].trim();
+    const missing = [
+      station && !head.includes(station) ? '車站' : '',
+      data.price.trim() && !head.includes(data.price.replace(/[,，\s]/g, '')) ? '價格' : '',
+    ].filter(Boolean);
+    if (missing.length === 2) issues.push({ level: 'warn', message: `前 125 字沒有提到${missing.join('和')}，手機版摺疊後讀者看不到重點。` });
   }
 
-  const normalizedText = text.replace(/[,，\s]/g, '');
-  const missingCore = [
-    { label: '價格', value: data.price },
-    { label: '車站', value: data.station },
-    { label: '格局', value: data.layout },
-  ].filter(item => item.value.trim() && !normalizedText.includes(item.value.replace(/[,，\s]/g, '')));
-  if (missingCore.length > 0) {
-    issues.push({ level: 'warn', message: `文案可能遺漏核心資訊：${missingCore.map(item => item.label).join('、')}。` });
+  // 2. 物件文案專用：租賃／買賣用語與核心資訊（只檢查中文版）
+  if (!isPost && isChinese) {
+    if (mode === ListingMode.SALE && /租金|賃料|敷金|押金|禮金/.test(text)) {
+      issues.push({ level: 'error', message: '目前是買賣物件，但文案出現租金／押金／禮金等租賃用語，請確認文案類型。' });
+    }
+    if (mode === ListingMode.RENTAL && /售價|販売価格|修繕積立金|買賣公寓/.test(text)) {
+      issues.push({ level: 'error', message: '目前是租賃物件，但文案出現售價／修繕積立金等買賣用語，請確認文案類型。' });
+    }
+    const compact = text.replace(/[,，\s]/g, '');
+    const missingCore = [
+      { label: '價格', value: data.price },
+      { label: '車站', value: data.station.split(/[,，、]/)[0] || '' },
+      { label: '格局', value: data.layout },
+    ].filter(item => item.value.trim() && !compact.includes(item.value.replace(/[,，\s]/g, '')));
+    if (missingCore.length > 0) issues.push({ level: 'warn', message: `文案可能遺漏核心資訊：${missingCore.map(item => item.label).join('、')}。` });
   }
 
-  const mdMatches = text.match(/(\*\*|\*|__|#{1,6}\s)/g);
+  // 3. 格式
+  const mdMatches = text.match(/(\*\*|__|^#{1,6}\s)/gm);
   if (mdMatches && mdMatches.length > 0) {
-    issues.push({ level: 'error', message: `偵測到 ${mdMatches.length} 處 markdown 符號（*、#等），Facebook 不會渲染，建議移除。` });
+    issues.push({ level: 'error', message: `偵測到 ${mdMatches.length} 處 markdown 符號（**、__ 或行首 #），社群平台不會顯示成粗體或標題，請移除。` });
   }
-
-  const emojiMatches = text.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu) || [];
-  if (style === CopyStyle.TEMPLATE && templateEmoji) {
-    if (emojiMatches.length > 3) {
-      issues.push({ level: 'warn', message: `黑白版型建議 emoji 最多 3 個，目前有 ${emojiMatches.length} 個。` });
-    }
-  } else if (skipEmojiCheck) {
-    if (emojiMatches.length > 0) {
-      issues.push({ level: 'warn', message: `這個版型不使用彩色 emoji，但文中偵測到 ${emojiMatches.length} 個，請移除。` });
-    }
+  const emojiCount = (text.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu) || []).length;
+  if (isPost) {
+    if (emojiCount > 3) issues.push({ level: 'warn', message: `emoji 有 ${emojiCount} 個，一般貼文建議 2 個以內。` });
+  } else if (style === CopyStyle.TEMPLATE) {
+    if (templateEmoji && emojiCount > 3) issues.push({ level: 'warn', message: `黑白版型建議 emoji 最多 3 個，目前有 ${emojiCount} 個。` });
+    if (!templateEmoji && emojiCount > 0) issues.push({ level: 'warn', message: `目前設定不用 emoji，但文中有 ${emojiCount} 個，請移除。` });
+  } else if (style === CopyStyle.MINIMAL) {
+    if (emojiCount > 0) issues.push({ level: 'warn', message: `簡約文青不使用 emoji，但文中有 ${emojiCount} 個，請移除。` });
   } else {
-    const lineCount = text.split('\n').filter(l => l.trim()).length || 1;
-    const density = emojiMatches.length / lineCount;
-    if (density > 1.5) {
-      issues.push({ level: 'warn', message: `emoji 密度偏高（平均每行 ${density.toFixed(1)} 個），閱讀起來可能太花，可考慮精簡。` });
-    } else if (emojiMatches.length === 0) {
-      issues.push({ level: 'warn', message: '完全沒有使用 emoji，貼文視覺上可能顯得單調。' });
-    }
+    const lineCount = text.split('\n').filter(line => line.trim()).length || 1;
+    if (emojiCount / lineCount > 1.5) issues.push({ level: 'warn', message: `emoji 平均每行 ${(emojiCount / lineCount).toFixed(1)} 個，讀起來太花，建議精簡。` });
   }
 
-  const dataNumbers = new Set(
-    Object.values(data).flatMap(v => String(v).match(/\d+/g) || [])
-  );
+  // 4. 事實：數字要能在來源找到（物件資料，或一般貼文的主題與素材）
+  const sourceText = isPost ? postSource : Object.values(data).join(' ');
+  const sourceNumbers = new Set(numbersOf(sourceText));
   const factualText = text
     .split('\n')
     .filter(line => !/(?:line|wechat|微信|聯絡|联系)\s*[:：]/i.test(line) && !line.trim().startsWith('#'))
     .join('\n');
-  const textNumbers = [...new Set(factualText.match(/\d{3,}/g) || [])];
-  const unknownNumbers = textNumbers.filter(n => !dataNumbers.has(n));
+  const unknownNumbers = [...new Set(numbersOf(factualText))].filter(n => !sourceNumbers.has(n) && !/^(?:20\d\d)$/.test(n));
   if (unknownNumbers.length > 0) {
-    issues.push({ level: 'warn', message: `文中出現原始資料找不到對應的數字：${unknownNumbers.join('、')}，請確認是否為 AI 誤植或編造。` });
+    issues.push({
+      level: 'warn',
+      message: isPost && !postSource.trim()
+        ? `沒有提供素材，文中卻出現數字：${unknownNumbers.join('、')}，請確認來源或刪掉。`
+        : `文中有${isPost ? '素材' : '物件資料'}裡找不到的數字：${unknownNumbers.join('、')}，請確認是否寫錯或編造。`,
+    });
   }
 
-  const addressLeak = findAddressLeak(text, data.address);
-  if (addressLeak.length > 0) {
-    issues.push({ level: 'error', message: `可能公開了完整地址：${addressLeak.map(hit => `「${hit.match}」`).join('、')}。${addressLeak[0].hint}。` });
-  }
-  const aiPhrases = findAiPhrases(text);
-  if (aiPhrases.length > 0) {
-    issues.push({ level: 'warn', message: `AI 套話：${aiPhrases.map(hit => `「${hit.match}」${hit.hint}`).join('；')}。` });
-  }
-  const chinaTerms = findChinaTerms(text);
-  if (chinaTerms.length > 0) {
-    issues.push({ level: 'warn', message: `中國用語：${chinaTerms.map(hit => `「${hit.match}」→ ${hit.hint}`).join('；')}。` });
-  }
-  const punctuation = findHalfWidthPunctuation(text);
-  if (punctuation.length > 0) {
-    issues.push({ level: 'warn', message: `標點：${punctuation.map(hit => `${hit.match}（${hit.hint}）`).join('；')}。` });
+  // 5. 隱私（物件文案）
+  if (!isPost) {
+    const addressLeak = findAddressLeak(text, data.address);
+    if (addressLeak.length > 0) issues.push({ level: 'error', message: `可能公開了完整地址：${addressLeak.map(hit => `「${hit.match}」`).join('、')}。${addressLeak[0].hint}。` });
   }
 
-  if (issues.length === 0) {
-    issues.push({ level: 'pass', message: '檢查通過，沒有發現明顯問題。' });
+  // 6. 中文寫作：AI 套話、中國用語、標點（日文、英文版不適用）
+  if (isChinese) {
+    const aiPhrases = findAiPhrases(text);
+    if (aiPhrases.length > 0) issues.push({ level: 'warn', message: `AI 套話：${aiPhrases.map(hit => `「${hit.match}」${hit.hint}`).join('；')}。` });
+    const chinaTerms = findChinaTerms(text);
+    if (chinaTerms.length > 0) issues.push({ level: 'warn', message: `中國用語：${chinaTerms.map(hit => `「${hit.match}」→ ${hit.hint}`).join('；')}。` });
+    const punctuation = findHalfWidthPunctuation(text);
+    if (punctuation.length > 0) issues.push({ level: 'warn', message: `標點：${punctuation.map(hit => `${hit.match}（${hit.hint}）`).join('；')}。` });
   }
+
+  if (issues.length === 0) issues.push({ level: 'pass', message: '檢查通過，沒有發現明顯問題。' });
   return issues;
 };
 
@@ -266,6 +306,14 @@ const runXiaohongshuCheck = (version: XiaohongshuVersion, address: string): PreP
   if (!p0.length && !p1.length && issues.length === 1) issues.push({ level: 'pass', message: '沒有發現違禁詞、導流字眼或地址外洩。' });
   return issues;
 };
+
+// 有些社團規定貼文要附上不動產業者的商號與免許番號；可在設定裡修改。
+const DEFAULT_COMPANY_INFO = '商号｜株式会社世嘉 Seika\n免許番号｜東京都知事免許（１）第１１１９４０号';
+// 早期版本存過的預設值：瀏覽器裡若還是這兩種，就換成目前的預設；使用者自己改過的內容不動。
+const OLD_COMPANY_DEFAULTS = [
+  '商號：株式会社世嘉 Seika\n免許番号：東京都知事免許（１）第１１１９４０号',
+  '商号：株式会社世嘉 Seika\n免許番号：東京都知事免許（１）第１１１９４０号',
+];
 
 type LanguageVersion = 'ZH' | TranslateLang | 'XHS' | 'THREADS' | 'IG';
 
@@ -333,6 +381,13 @@ const App = () => {
   const [isSuggesting, setIsSuggesting] = useState(false);
   const [selectionPrompt, setSelectionPrompt] = useState('');
   const [showSaved, setShowSaved] = useState(false);
+  const [checkTarget, setCheckTarget] = useState('');
+  const [companyInfo, setCompanyInfo] = useState<string>(() => {
+    const stored = loadLS(LS_KEYS.companyInfo, DEFAULT_COMPANY_INFO);
+    return OLD_COMPANY_DEFAULTS.includes(stored) ? DEFAULT_COMPANY_INFO : stored;
+  });
+  // 沒有選取文字時按右鍵：記住游標位置，選單提供「在這裡插入商號」
+  const [caretMenu, setCaretMenu] = useState<{ pos: number; x: number; y: number } | null>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const [bundles, setBundles] = useState<Record<string, VersionBundle>>({});
   const bundlesRef = useRef(bundles);
@@ -376,6 +431,7 @@ const App = () => {
   useEffect(() => { localStorage.setItem(LS_KEYS.platforms, JSON.stringify(targetPlatforms)); }, [targetPlatforms]);
   useEffect(() => { localStorage.setItem(LS_KEYS.samples, JSON.stringify(mySamples)); }, [mySamples]);
   useEffect(() => { localStorage.setItem(LS_KEYS.useSamples, JSON.stringify(useSamples)); }, [useSamples]);
+  useEffect(() => { localStorage.setItem(LS_KEYS.companyInfo, JSON.stringify(companyInfo)); }, [companyInfo]);
   useEffect(() => { localStorage.setItem(LS_KEYS.suitableAudiences, JSON.stringify(suitableAudiences)); }, [suitableAudiences]);
 
   // AI 改文輸入框：打字時自動長高，上限 200px 後內部捲動；清空（送出後）自動縮回單行
@@ -705,6 +761,30 @@ const App = () => {
     adaptPlatforms(text, isPostMode ? 'POST' : mode, activeKey);
   };
 
+  // --- 插入商號 ---
+  // pos 省略時插在文末、hashtag 之前；前後各空一行。
+  const insertCompanyInfo = (pos?: number) => {
+    const block = companyInfo.trim();
+    const text = versionText(activeLanguage);
+    if (!block || !text) return;
+    const firstLine = block.split('\n')[0].trim();
+    if (firstLine && text.includes(firstLine) && !window.confirm('文章裡已經有商號了，還要再插入一次嗎？')) return;
+    let at = pos;
+    if (at === undefined) {
+      const lines = text.replace(/\s+$/, '').split('\n');
+      let cut = lines.length;
+      while (cut > 0 && (lines[cut - 1].trim().startsWith('#') || !lines[cut - 1].trim())) cut--;
+      at = lines.slice(0, cut).join('\n').length;
+    }
+    const before = text.slice(0, at).replace(/\s+$/, '');
+    const after = text.slice(at).replace(/^\s+/, '');
+    const next = [before, block, after].filter(Boolean).join('\n\n');
+    if (activeLanguage === 'ZH') pushToHistory(next, false);
+    else updateActiveText(next);
+    setSelection(null);
+    setCaretMenu(null);
+  };
+
   // --- 選取文字改寫 ---
   const numbersIn = (text: string) => (text.match(/\d+(?:[.,]\d+)*/g) || []).map(n => n.replace(/,/g, '')).sort().join('|');
 
@@ -800,6 +880,7 @@ const App = () => {
       const version = await withTimeout(generateXiaohongshuVersion(generatedText, propertyData, appMode === 'POST' ? 'POST' : mode), 90_000, '小紅書版產生逾時');
       setXhsVersion(version);
       setActiveLanguage('XHS');
+      setCheckTarget(`小紅書版（${xhsScript === 'SC' ? '簡體' : '繁體'}）`);
       setCheckResults(runXiaohongshuCheck(version, propertyData.address));
     } catch (error) {
       console.error('Xiaohongshu version failed', error);
@@ -874,12 +955,25 @@ const App = () => {
     setHookOptions([]);
   };
 
+  // 檢查畫面上正在看的那一版：分頁決定平台規則，日文／英文版跳過中文寫作規則。
   const handlePrePublishCheck = () => {
+    const label = { ZH: targetPlatforms.includes('FB') ? 'FB 版' : '主文', THREADS: 'Threads 版', IG: 'IG 版', XHS: '小紅書版', JA: '日文版', EN: '英文版' }[activeLanguage];
+    setCheckTarget(activeLanguage === 'XHS' ? `${label}（${xhsScript === 'SC' ? '簡體' : '繁體'}）` : label);
     if (activeLanguage === 'XHS' && xhsVersion) {
       setCheckResults(runXiaohongshuCheck(xhsVersion, propertyData.address));
       return;
     }
-    setCheckResults(runPrePublishCheck(generatedText, propertyData, mode, copyStyle, templateEmoji));
+    setCheckResults(runPrePublishCheck({
+      text: versionText(activeLanguage),
+      platform: activeLanguage === 'ZH' ? 'FB' : activeLanguage === 'THREADS' || activeLanguage === 'IG' ? activeLanguage : null,
+      isChinese: activeLanguage !== 'JA' && activeLanguage !== 'EN',
+      isPost: appMode === 'POST',
+      data: propertyData,
+      mode,
+      style: copyStyle,
+      templateEmoji,
+      postSource: `${postTopic}\n${postMaterials}`,
+    }));
   };
 
   const copyToClipboard = () => {
@@ -925,6 +1019,7 @@ const App = () => {
         setSelection(null);
         setSuggestion(null);
         setShowSaved(false);
+        setCaretMenu(null);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -1118,6 +1213,11 @@ const App = () => {
               <textarea value={hashtags.sale} onChange={(e) => setHashtags(prev => ({ ...prev, sale: e.target.value }))} className="ld-textarea" />
             </div>
             <div className="ld-section">
+              <h3>公司商號 <small>按「插入商號」時插入這段</small></h3>
+              <textarea value={companyInfo} onChange={(e) => setCompanyInfo(e.target.value)} className="ld-textarea" />
+              <button className="text-[12px] text-[var(--ink-note)] mt-1" onClick={() => setCompanyInfo(DEFAULT_COMPANY_INFO)}>恢復預設</button>
+            </div>
+            <div className="ld-section">
               <h3>我的範文 <small>一般貼文可參考你的口吻</small></h3>
               <textarea value={mySamples} onChange={(e) => setMySamples(e.target.value)} className="ld-textarea !min-h-[120px]" placeholder="貼上 2–5 篇你自己寫、覺得最像你的貼文，篇與篇之間空一行" />
             </div>
@@ -1282,7 +1382,7 @@ const App = () => {
                   const m = measure(lang);
                   const pending = lang === 'XHS' && !xhsVersion;
                   return (
-                    <button key={lang} role="tab" className="tab" aria-selected={activeLanguage === lang} onClick={() => (pending ? (isAdaptingPlatforms ? null : handleGenerateXiaohongshu()) : setActiveLanguage(lang))}>
+                    <button key={lang} role="tab" className="tab" aria-selected={activeLanguage === lang} onClick={() => { setCheckResults(null); if (pending) { if (!isAdaptingPlatforms) handleGenerateXiaohongshu(); } else setActiveLanguage(lang); }}>
                       {label}
                       {pending ? (isAdaptingPlatforms || isGeneratingXhs ? <Loader2 className="w-3 h-3 animate-spin" /> : <span className="text-[11px] text-[var(--g)]">產生</span>) : <span className={`ld-dot ${m.level}`} />}
                     </button>
@@ -1292,7 +1392,7 @@ const App = () => {
                 {activeLanguage === 'XHS' && xhsVersion && (
                   <div className="ld-script" role="group" aria-label="字形">
                     {([['SC', '簡體'], ['TC', '繁體']] as const).map(([script, label]) => (
-                      <button key={script} aria-pressed={xhsScript === script} onClick={() => setXhsScript(script)}>{label}</button>
+                      <button key={script} aria-pressed={xhsScript === script} onClick={() => { setXhsScript(script); setCheckResults(null); }}>{label}</button>
                     ))}
                   </div>
                 )}
@@ -1328,7 +1428,7 @@ const App = () => {
               </div>
             )}
 
-            <div className="ld-canvas" onMouseDown={(e) => { if (e.target === e.currentTarget) setSelection(null); }}>
+            <div className="ld-canvas" onMouseDown={(e) => { if (e.target === e.currentTarget) { setSelection(null); setCaretMenu(null); } }}>
               {variants.length > 0 ? (
                 <>
                   <p className="max-w-[640px] mx-auto mb-3 flex justify-between text-[13px] text-[var(--ink-note)]">挑一個版本（共 {variants.length} 版）<button onClick={() => setVariants([])}>取消</button></p>
@@ -1350,10 +1450,16 @@ const App = () => {
                       ref={editorRef}
                       value={activeText}
                       onChange={(e) => { setSelection(null); updateActiveText(e.target.value); }}
-                      onMouseDown={(e) => { setSelection(null); dragStartRef.current = { x: e.clientX, y: e.clientY }; }}
+                      onMouseDown={(e) => { setSelection(null); setCaretMenu(null); dragStartRef.current = { x: e.clientX, y: e.clientY }; }}
                       onMouseUp={(e) => handleEditorSelect(e)}
                       onKeyUp={(e) => { if (e.shiftKey) handleEditorSelect(e); }}
-                      onContextMenu={(e) => { if (e.currentTarget.selectionStart !== e.currentTarget.selectionEnd && !suggestion) { e.preventDefault(); handleEditorSelect(e, true); } }}
+                      onContextMenu={(e) => {
+                        if (suggestion) return;
+                        e.preventDefault();
+                        const el = e.currentTarget;
+                        if (el.selectionStart !== el.selectionEnd) handleEditorSelect(e, true);
+                        else setCaretMenu({ pos: el.selectionStart, x: e.clientX, y: e.clientY });
+                      }}
                       className="ld-editor"
                       aria-label="文案內容"
                     />
@@ -1364,6 +1470,7 @@ const App = () => {
                         <div className="ld-foot">
                           {m.max ? <div className="ld-ruler" aria-hidden="true"><i className={m.level === 'ok' ? '' : m.level} style={{ width: `${ratio * 100}%` }} /></div> : <div className="flex-1" />}
                           <span className="n">{m.label} {m.used.toLocaleString()}{m.max ? ` / ${m.max.toLocaleString()}` : ''} 字</span>
+                          <button className="ld-btn" onClick={() => insertCompanyInfo()} disabled={isRewriting || !companyInfo.trim()} title="插在文末、hashtag 之前；也可以在文案裡按右鍵插在任意位置">插入商號</button>
                           <button className="ld-btn" onClick={handlePrePublishCheck} disabled={isRewriting}><CheckCircle2 className="w-3.5 h-3.5" /> 發文前檢查</button>
                           {m.note && <p className={`note ${m.level !== 'ok' ? 'wn' : ''}`}>{m.note}</p>}
                           <p className="note flex flex-wrap items-center gap-2">
@@ -1388,7 +1495,7 @@ const App = () => {
 
                   {checkResults && (
                     <div className="ld-card">
-                      <h4>發文前檢查 <button onClick={() => setCheckResults(null)} className="text-[12px] text-[var(--ink-mute)]">關閉</button></h4>
+                      <h4>發文前檢查・{checkTarget} <button onClick={() => setCheckResults(null)} className="text-[12px] text-[var(--ink-mute)]">關閉</button></h4>
                       <div className="flex flex-col gap-1.5">
                         {checkResults.map((issue, i) => (
                           <p key={i} className="flex items-start gap-2 text-[13px] text-[var(--ink-soft)]">
@@ -1437,9 +1544,20 @@ const App = () => {
           <hr />
           {TONE_ACTIONS.map(([label, instruction]) => <button key={label} onMouseDown={(e) => e.preventDefault()} onClick={() => runSelectionRewrite(instruction)}>換成{label}語氣</button>)}
           <hr />
+          <button onMouseDown={(e) => e.preventDefault()} onClick={() => insertCompanyInfo(selection.end)}>在選取文字後插入商號</button>
+          <hr />
           <form className="px-1 pb-1" onSubmit={(e) => { e.preventDefault(); runSelectionRewrite(selectionPrompt); }}>
             <input value={selectionPrompt} onChange={(e) => setSelectionPrompt(e.target.value)} placeholder="自訂指令，按 Enter" aria-label="自訂改寫指令" />
           </form>
+        </div>
+      )}
+
+      {caretMenu && (
+        <div className="ld-menu" style={{ left: clampX(caretMenu.x + 110, 220), top: Math.min(caretMenu.y + 6, window.innerHeight - 120) }} role="menu">
+          <button role="menuitem" onClick={() => insertCompanyInfo(caretMenu.pos)}>在這裡插入商號</button>
+          <button role="menuitem" onClick={() => insertCompanyInfo()}>插在文末</button>
+          <hr />
+          <p className="px-2.5 py-1 text-[11.5px] text-[var(--ink-mute)]">反白文字再按右鍵，可以改寫那一段</p>
         </div>
       )}
 

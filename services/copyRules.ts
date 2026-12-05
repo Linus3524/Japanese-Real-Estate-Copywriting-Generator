@@ -1,51 +1,12 @@
 // 文案寫作規則：AI 套話、中國用語、標點與隱私。
-// 生成與改寫的提示詞共用 buildWritingRules()，發文前檢查共用 find*() 系列函式，
-// 兩邊用同一份清單，避免「提示詞禁止了、檢查卻沒抓」的落差。
+// 生成與改寫的提示詞共用 buildWritingRules()；繁體版用 applyTaiwanTerms() 換成台灣用語；
+// 地址外洩由 findAddressLeak() 在文案上方自動提醒。
 // 套話與用語清單參考 speak-human-tw、shuorenhua-zh-tw（皆 MIT），來源見 THIRD_PARTY_NOTICES.md。
 
 export interface RuleHit {
   match: string;
   hint: string;
 }
-
-// --- AI 套話：生成時禁止、檢查時標示 ---
-// 只收房仲貼文實際會出現的類型；每條都附改法，檢查結果直接顯示給使用者。
-const AI_PHRASES: { pattern: RegExp; hint: string }[] = [
-  { pattern: /值得(?:注意|一提)的是/, hint: '刪掉，直接講重點' },
-  { pattern: /眾所周知|不可否認|不得不說|毫不誇張地說/, hint: '刪掉，直接講' },
-  { pattern: /在(?:當今|這個)[^，。\n]{0,8}(?:時代|社會)/, hint: '時代大帽子，第一句就寫這間物件' },
-  { pattern: /隨著[^，。\n]{1,12}的?(?:不斷)?發展/, hint: '時代大帽子，刪掉' },
-  { pattern: /總的來說|綜上所述|總而言之/, hint: '罐頭收尾，停在最後一個具體句子即可' },
-  { pattern: /希望(?:這篇)?(?:對|能幫到)(?:大家|你|您)/, hint: '對話殘留，刪掉' },
-  { pattern: /不僅[^。\n]{1,24}?更/, hint: '「不僅⋯更⋯」改直述' },
-  { pattern: /不只是[^。\n]{1,24}?更是/, hint: '「不只是⋯更是⋯」改直述' },
-  { pattern: /在[^，。\n]{1,10}與[^，。\n]{1,10}之間取得(?:完美)?平衡|兼顧[^，。\n]{1,8}與/, hint: '空泛平衡句，改成具體條件' },
-  { pattern: /至關重要|舉足輕重|意義非凡|前所未有/, hint: '空泛強調，說清楚具體是什麼' },
-  { pattern: /理想(?:生活|居所|的家)|夢想中的家|質感生活|品味生活/, hint: '房仲罐頭詞，改寫具體設備或生活場景' },
-  { pattern: /生活機能(?:完善|優越|便利|齊全)|機能完善/, hint: '寫出實際有什麼：超市、商店街、藥妝店' },
-  { pattern: /交通(?:四通八達|便利|便捷)/, hint: '寫出幾分鐘到哪個大站' },
-  { pattern: /鬧中取靜|從容自在|盡享|坐擁|匠心|尊榮|極致/, hint: '浮誇用語，改具體事實' },
-  { pattern: /量身打造|為(?:追求|喜歡)[^，。\n]{1,12}的你/, hint: '行銷腔，直接說適合誰' },
-  { pattern: /不可錯過|稀有釋出|錯過不再|心動不如馬上行動|手刀/, hint: '催促式行銷，刪掉' },
-  { pattern: /打造|賦能|助力/, hint: '中國商業黑話，改「建立」「幫」或整句改寫' },
-  { pattern: /首先[^。\n]*其次[^。\n]*最後/, hint: '首先／其次／最後三段式，改自然段落' },
-];
-
-// 「不是 A，而是 B」整篇最多一次，單獨計數。
-const NOT_BUT_PATTERN = /不是[^，。\n]{1,20}[，,]?\s*而是/g;
-
-export const findAiPhrases = (text: string): RuleHit[] => {
-  const hits: RuleHit[] = [];
-  for (const { pattern, hint } of AI_PHRASES) {
-    const match = text.match(pattern);
-    if (match) hits.push({ match: match[0], hint });
-  }
-  const notBut = text.match(NOT_BUT_PATTERN) || [];
-  if (notBut.length > 1) {
-    hits.push({ match: `「不是⋯而是⋯」出現 ${notBut.length} 次`, hint: '整篇最多一次，其餘改直述' });
-  }
-  return hits;
-};
 
 // --- 中國用語：一般用語加上房地產用語 ---
 // 雙用詞（地鐵、自行車、空調等）不列，避免誤殺；東京的「地鐵」本來就是正式名稱。
@@ -58,33 +19,11 @@ const CN_TW_TERMS: [string, string][] = [
   ['交房', '交屋'], ['中介', '仲介'], ['房產證', '權狀'], ['入住率', '入住比例'], ['小夥伴', '朋友'],
 ];
 
-export const findChinaTerms = (text: string): RuleHit[] =>
-  CN_TW_TERMS
-    .filter(([cn]) => text.includes(cn))
-    // 「裝修」會被「精裝修」包含，已命中長詞時不重複列出短詞。
-    .filter(([cn], _, list) => !list.some(([other]) => other !== cn && other.includes(cn) && text.includes(other)))
-    .map(([cn, tw]) => ({ match: cn, hint: `台灣慣用「${tw}」` }));
-
 // 直接替換成台灣用語：清單只收不會誤殺的詞，長詞先換（精裝修 先於 裝修）。
 export const applyTaiwanTerms = (text: string): string =>
   [...CN_TW_TERMS]
     .sort((a, b) => b[0].length - a[0].length)
     .reduce((result, [cn, tw]) => result.split(cn).join(tw), text);
-
-// --- 標點：中文句子用全形 ---
-export const findHalfWidthPunctuation = (text: string): RuleHit[] => {
-  const hits: RuleHit[] = [];
-  const lines = text.split('\n').filter(line => !line.trim().startsWith('#') && !/https?:\/\//.test(line));
-  const joined = lines.join('\n');
-  const halfComma = joined.match(/[一-鿿][,!?;:](?=[一-鿿\s]|$)/g) || [];
-  if (halfComma.length > 0) {
-    hits.push({ match: halfComma.slice(0, 3).join(' '), hint: '中文句子改用全形標點「，！？；：」' });
-  }
-  if (/\.{3}/.test(joined)) {
-    hits.push({ match: '...', hint: '刪節號改用「⋯⋯」' });
-  }
-  return hits;
-};
 
 // --- 隱私：不寫物件名稱與完整地址，只到區 ---
 // 「東京都板橋区坂下3-23-8」→「板橋区」；政令指定都市取到區（川崎市中原区），其他市只取市名，

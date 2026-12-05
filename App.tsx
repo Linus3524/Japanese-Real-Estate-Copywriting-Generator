@@ -21,7 +21,7 @@ import {
 } from './services/geminiService';
 import { PLATFORMS, PlatformId, getPlatform, countChars, splitThread, capHashtags } from './services/platforms';
 import { findXiaohongshuProhibitedWords } from './services/rules/prohibitedWords';
-import { findAiPhrases, findChinaTerms, findHalfWidthPunctuation, findAddressLeak } from './services/copyRules';
+import { findAddressLeak } from './services/copyRules';
 import { COPY_TEMPLATES, DEFAULT_TEMPLATE_ID, renderTemplatePreview } from './services/copyTemplates';
 import {
   Building2,
@@ -126,11 +126,6 @@ const SECTION_REWRITE_ACTIONS = [
   { label: '修改結尾', description: '只調整物件推薦文字', instruction: '只修改物件推薦或生活情境的結尾敘述，保持簡短自然。個人介紹、適合族群、聯絡方式、Facebook提醒及Hashtag必須逐字保留。' },
 ];
 
-interface PrePublishIssue {
-  level: 'pass' | 'warn' | 'error';
-  message: string;
-}
-
 // 生成前的本機防呆：以只有買賣／租賃才會出現的欄位與價格單位交叉檢查。
 // 無明確證據時保留使用者目前選擇，不用單一模糊欄位擅自切換。
 const inferListingMode = (data: PropertyData, currentMode: ListingMode): ListingMode => {
@@ -152,126 +147,40 @@ const inferListingMode = (data: PropertyData, currentMode: ListingMode): Listing
   return currentMode;
 };
 
-// 發文前檢查：本機規則，不呼叫 AI。檢查畫面上正在看的那一版，依平台、語言與模式套用對應規則。
-interface CheckContext {
+// 自動警示：只放判斷準確、出錯代價又高的問題，沒有問題就不顯示。
+// 字數超過平台上限不在這裡，而是由底部字數直接標紅。
+interface AlertContext {
   text: string;
-  platform: PlatformId | null; // 日文、英文版沒有對應平台
-  isChinese: boolean;
+  lang: string;
   isPost: boolean;
   data: PropertyData;
   mode: ListingMode;
-  style: CopyStyle;
-  templateEmoji: boolean;
-  postSource: string; // 一般貼文的主題與素材，數字只能來自這裡
+  xhs: XiaohongshuVersion | null;
 }
 
-// 數字比對前先拿掉千分位逗號，避免「3,799」與「3799」被當成不同數字；串文編號「1/3」不算。
-// 只看小數與兩位數以上，個位數（1K、2LDK 的 2）太常見，比對沒有意義。
-const numbersOf = (text: string) =>
-  text
-    .replace(/(\d),(?=\d{3})/g, '$1')
-    .replace(/^\s*\d+\s*\/\s*\d+\s*$/gm, '')
-    .match(/\d+\.\d+|\d{2,}/g) || [];
-
-const runPrePublishCheck = ({ text, platform, isChinese, isPost, data, mode, style, templateEmoji, postSource }: CheckContext): PrePublishIssue[] => {
-  const issues: PrePublishIssue[] = [];
-
-  // 1. 平台規則
-  if (platform === 'THREADS') {
-    const posts = splitThread(text);
-    posts.forEach((post, index) => {
-      const length = countChars(post);
-      const label = posts.length > 1 ? `第 ${index + 1} 則` : '貼文';
-      if (length > 500) issues.push({ level: 'error', message: `Threads ${label} ${length} 字，超過 500 字上限會發不出去，請縮短 ${length - 500} 字或拆成串文。` });
-    });
-  }
-  if (platform === 'IG') {
-    const length = countChars(text);
-    const tags = (text.match(/#[^\s#]+/g) || []).length;
-    if (length > 2200) issues.push({ level: 'error', message: `IG 說明 ${length.toLocaleString()} 字，超過 2,200 字上限。` });
-    if (tags > 30) issues.push({ level: 'error', message: `IG hashtag 有 ${tags} 個，超過 30 個上限。` });
-  }
-  if ((platform === 'FB' || platform === 'IG') && !isPost) {
-    // 手機版約 125 字後摺疊：重點要在摺疊前出現
-    const head = [...text].slice(0, 125).join('').replace(/[,，\s]/g, '');
-    const station = data.station.split(/[,，、]/)[0].trim();
-    const missing = [
-      station && !head.includes(station) ? '車站' : '',
-      data.price.trim() && !head.includes(data.price.replace(/[,，\s]/g, '')) ? '價格' : '',
-    ].filter(Boolean);
-    if (missing.length === 2) issues.push({ level: 'warn', message: `前 125 字沒有提到${missing.join('和')}，手機版摺疊後讀者看不到重點。` });
-  }
-
-  // 2. 物件文案專用：租賃／買賣用語與核心資訊（只檢查中文版）
-  if (!isPost && isChinese) {
-    if (mode === ListingMode.SALE && /租金|賃料|敷金|押金|禮金/.test(text)) {
-      issues.push({ level: 'error', message: '目前是買賣物件，但文案出現租金／押金／禮金等租賃用語，請確認文案類型。' });
-    }
-    if (mode === ListingMode.RENTAL && /售價|販売価格|修繕積立金|買賣公寓/.test(text)) {
-      issues.push({ level: 'error', message: '目前是租賃物件，但文案出現售價／修繕積立金等買賣用語，請確認文案類型。' });
-    }
-    const compact = text.replace(/[,，\s]/g, '');
-    const missingCore = [
-      { label: '價格', value: data.price },
-      { label: '車站', value: data.station.split(/[,，、]/)[0] || '' },
-      { label: '格局', value: data.layout },
-    ].filter(item => item.value.trim() && !compact.includes(item.value.replace(/[,，\s]/g, '')));
-    if (missingCore.length > 0) issues.push({ level: 'warn', message: `文案可能遺漏核心資訊：${missingCore.map(item => item.label).join('、')}。` });
-  }
-
-  // 3. 格式
-  const mdMatches = text.match(/(\*\*|__|^#{1,6}\s)/gm);
-  if (mdMatches && mdMatches.length > 0) {
-    issues.push({ level: 'error', message: `偵測到 ${mdMatches.length} 處 markdown 符號（**、__ 或行首 #），社群平台不會顯示成粗體或標題，請移除。` });
-  }
-  const emojiCount = (text.match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu) || []).length;
-  if (isPost) {
-    if (emojiCount > 3) issues.push({ level: 'warn', message: `emoji 有 ${emojiCount} 個，一般貼文建議 2 個以內。` });
-  } else if (style === CopyStyle.TEMPLATE) {
-    if (templateEmoji && emojiCount > 3) issues.push({ level: 'warn', message: `黑白版型建議 emoji 最多 3 個，目前有 ${emojiCount} 個。` });
-    if (!templateEmoji && emojiCount > 0) issues.push({ level: 'warn', message: `目前設定不用 emoji，但文中有 ${emojiCount} 個，請移除。` });
-  } else if (style === CopyStyle.MINIMAL) {
-    if (emojiCount > 0) issues.push({ level: 'warn', message: `簡約文青不使用 emoji，但文中有 ${emojiCount} 個，請移除。` });
-  } else {
-    const lineCount = text.split('\n').filter(line => line.trim()).length || 1;
-    if (emojiCount / lineCount > 1.5) issues.push({ level: 'warn', message: `emoji 平均每行 ${(emojiCount / lineCount).toFixed(1)} 個，讀起來太花，建議精簡。` });
-  }
-
-  // 4. 事實：數字要能在來源找到（物件資料，或一般貼文的主題與素材）
-  const sourceText = isPost ? postSource : Object.values(data).join(' ');
-  const sourceNumbers = new Set(numbersOf(sourceText));
-  const factualText = text
-    .split('\n')
-    .filter(line => !/(?:line|wechat|微信|聯絡|联系)\s*[:：]/i.test(line) && !line.trim().startsWith('#'))
-    .join('\n');
-  const unknownNumbers = [...new Set(numbersOf(factualText))].filter(n => !sourceNumbers.has(n) && !/^(?:20\d\d)$/.test(n));
-  if (unknownNumbers.length > 0) {
-    issues.push({
-      level: 'warn',
-      message: isPost && !postSource.trim()
-        ? `沒有提供素材，文中卻出現數字：${unknownNumbers.join('、')}，請確認來源或刪掉。`
-        : `文中有${isPost ? '素材' : '物件資料'}裡找不到的數字：${unknownNumbers.join('、')}，請確認是否寫錯或編造。`,
-    });
-  }
-
-  // 5. 隱私（物件文案）
+const collectAlerts = ({ text, lang, isPost, data, mode, xhs }: AlertContext): string[] => {
+  if (!text) return [];
+  const alerts: string[] = [];
+  const isChinese = lang !== 'JA' && lang !== 'EN';
   if (!isPost) {
-    const addressLeak = findAddressLeak(text, data.address);
-    if (addressLeak.length > 0) issues.push({ level: 'error', message: `可能公開了完整地址：${addressLeak.map(hit => `「${hit.match}」`).join('、')}。${addressLeak[0].hint}。` });
+    const leak = findAddressLeak(text, data.address);
+    if (leak.length > 0) alerts.push(`可能公開了完整地址「${leak[0].match}」，文案只寫到區就好。`);
+    if (isChinese && mode === ListingMode.SALE && /租金|賃料|敷金|押金|禮金/.test(text)) {
+      alerts.push('這是買賣物件，文案卻出現租金、押金或禮金等租賃用語。');
+    }
+    if (isChinese && mode === ListingMode.RENTAL && /售價|販売価格|修繕積立金/.test(text)) {
+      alerts.push('這是租賃物件，文案卻出現售價或修繕積立金等買賣用語。');
+    }
   }
-
-  // 6. 中文寫作：AI 套話、中國用語、標點（日文、英文版不適用）
-  if (isChinese) {
-    const aiPhrases = findAiPhrases(text);
-    if (aiPhrases.length > 0) issues.push({ level: 'warn', message: `AI 套話：${aiPhrases.map(hit => `「${hit.match}」${hit.hint}`).join('；')}。` });
-    const chinaTerms = findChinaTerms(text);
-    if (chinaTerms.length > 0) issues.push({ level: 'warn', message: `中國用語：${chinaTerms.map(hit => `「${hit.match}」→ ${hit.hint}`).join('；')}。` });
-    const punctuation = findHalfWidthPunctuation(text);
-    if (punctuation.length > 0) issues.push({ level: 'warn', message: `標點：${punctuation.map(hit => `${hit.match}（${hit.hint}）`).join('；')}。` });
+  // 小紅書詞庫是簡體字：不論目前看簡體或繁體，都用簡體版比對
+  if (lang === 'XHS' && xhs) {
+    const hits = findXiaohongshuProhibitedWords(xhs.sc);
+    const p0 = hits.filter(hit => hit.level === 'P0').map(hit => `「${hit.word}」`);
+    const p1 = hits.filter(hit => hit.level === 'P1').map(hit => `「${hit.word}」`);
+    if (p0.length) alerts.push(`小紅書違禁詞 ${p0.join('、')}，可能被限流或刪文。`);
+    if (p1.length) alerts.push(`小紅書風險詞 ${p1.join('、')}，建議換掉。`);
   }
-
-  if (issues.length === 0) issues.push({ level: 'pass', message: '檢查通過，沒有發現明顯問題。' });
-  return issues;
+  return alerts;
 };
 
 // 小紅書版：第一行是標題，最後一行是話題標籤，中間是正文。
@@ -280,31 +189,6 @@ const splitXiaohongshuText = (text: string) => {
   const title = (lines.shift() || '').trim();
   if (lines.length && lines[lines.length - 1].trim().startsWith('#')) lines.pop();
   return { title, body: lines.join('\n').trim() };
-};
-
-// 小紅書版檢查：詞庫是簡體字，違禁詞一律比對簡體版；長度依平台上限（標題 20 字、正文 1,000 字）。
-const runXiaohongshuCheck = (version: XiaohongshuVersion, address: string): PrePublishIssue[] => {
-  const issues: PrePublishIssue[] = [];
-  const { title, body } = splitXiaohongshuText(version.sc);
-  const titleLength = [...title].length;
-  const bodyLength = [...body].length;
-  issues.push({ level: 'pass', message: `字數：標題 ${titleLength}／20 字，正文 ${bodyLength.toLocaleString()}／1,000 字（以簡體版計算）。` });
-  if (titleLength > 20) issues.push({ level: 'error', message: `標題超過小紅書 20 字上限，請縮短 ${titleLength - 20} 字。` });
-  if (bodyLength > 1000) issues.push({ level: 'error', message: `正文超過小紅書 1,000 字上限，請刪減 ${bodyLength - 1000} 字。` });
-  if (version.removedContactLines > 0) {
-    issues.push({ level: 'warn', message: `已自動拿掉 ${version.removedContactLines} 行聯絡資訊或其他平台名稱：小紅書禁止站外導流，請改用評論區互動。` });
-  }
-  const hits = findXiaohongshuProhibitedWords(version.sc);
-  const p0 = hits.filter(hit => hit.level === 'P0');
-  const p1 = hits.filter(hit => hit.level === 'P1');
-  if (p0.length) issues.push({ level: 'error', message: `違禁詞（可能被限流或刪文）：${p0.map(hit => `「${hit.word}」${hit.category}`).join('、')}。` });
-  if (p1.length) issues.push({ level: 'warn', message: `風險詞（建議替換）：${p1.map(hit => `「${hit.word}」${hit.category}`).join('、')}。` });
-  const leaks = [...findAddressLeak(version.sc, address), ...findAddressLeak(version.tc, address)];
-  if (leaks.length) issues.push({ level: 'error', message: `可能公開了完整地址：「${leaks[0].match}」，只寫到區即可。` });
-  const emojiCount = (version.sc.match(/[\u{1F300}-\u{1FAFF}]/gu) || []).length;
-  if (emojiCount > 3) issues.push({ level: 'warn', message: `彩色 emoji 有 ${emojiCount} 個，建議 3 個以內。` });
-  if (!p0.length && !p1.length && issues.length === 1) issues.push({ level: 'pass', message: '沒有發現違禁詞、導流字眼或地址外洩。' });
-  return issues;
 };
 
 // 有些社團規定貼文要附上不動產業者的商號與免許番號；可在設定裡修改。
@@ -381,7 +265,6 @@ const App = () => {
   const [isSuggesting, setIsSuggesting] = useState(false);
   const [selectionPrompt, setSelectionPrompt] = useState('');
   const [showSaved, setShowSaved] = useState(false);
-  const [checkTarget, setCheckTarget] = useState('');
   const [companyInfo, setCompanyInfo] = useState<string>(() => {
     const stored = loadLS(LS_KEYS.companyInfo, DEFAULT_COMPANY_INFO);
     return OLD_COMPANY_DEFAULTS.includes(stored) ? DEFAULT_COMPANY_INFO : stored;
@@ -407,7 +290,6 @@ const App = () => {
   const [showCoach, setShowCoach] = useState(false);
   const [hookOptions, setHookOptions] = useState<string[]>([]);
   const [isGeneratingHooks, setIsGeneratingHooks] = useState(false);
-  const [checkResults, setCheckResults] = useState<PrePublishIssue[] | null>(null);
 
   // History State
   const [textHistory, setTextHistory] = useState<string[]>([]);
@@ -460,7 +342,6 @@ const App = () => {
   const updateCurrentHistory = (text: string) => {
     setGeneratedText(text);
     setHookOptions([]);
-    setCheckResults(null);
     setTranslatedVersions({});
     setXhsVersion(null);
     setPlatformVersions({});
@@ -474,7 +355,6 @@ const App = () => {
 
   const pushToHistory = (text: string, reset: boolean = false) => {
     setGeneratedText(text);
-    setCheckResults(null);
     setTranslatedVersions({});
     setXhsVersion(null);
     setPlatformVersions({});
@@ -496,7 +376,6 @@ const App = () => {
       setHistoryIndex(newIndex);
       setGeneratedText(textHistory[newIndex]);
       setHookOptions([]);
-      setCheckResults(null);
       setTranslatedVersions({});
       setXhsVersion(null);
       setPlatformVersions({});
@@ -510,7 +389,6 @@ const App = () => {
       setHistoryIndex(newIndex);
       setGeneratedText(textHistory[newIndex]);
       setHookOptions([]);
-      setCheckResults(null);
       setTranslatedVersions({});
       setXhsVersion(null);
       setPlatformVersions({});
@@ -640,7 +518,6 @@ const App = () => {
     setPlatformVersions(bundle?.platforms ?? {});
     setActiveLanguage('ZH');
     setHookOptions([]);
-    setCheckResults(null);
     setSelection(null);
     setSuggestion(null);
     setVariants([]);
@@ -837,7 +714,6 @@ const App = () => {
     if (!generatedText || !instruction.trim()) return;
     setIsRewriting(true);
     setHookOptions([]);
-    setCheckResults(null);
     try {
       const imageParts = uploadedFiles.map(f => ({ mimeType: f.mimeType, data: f.base64 }));
       // 簡約文青型沒有 emoji 版的適合族群區塊，改寫時不要再插入。
@@ -875,13 +751,10 @@ const App = () => {
     setIsGeneratingXhs(true);
     setIsRewriting(true);
     setHookOptions([]);
-    setCheckResults(null);
     try {
       const version = await withTimeout(generateXiaohongshuVersion(generatedText, propertyData, appMode === 'POST' ? 'POST' : mode), 90_000, '小紅書版產生逾時');
       setXhsVersion(version);
       setActiveLanguage('XHS');
-      setCheckTarget(`小紅書版（${xhsScript === 'SC' ? '簡體' : '繁體'}）`);
-      setCheckResults(runXiaohongshuCheck(version, propertyData.address));
     } catch (error) {
       console.error('Xiaohongshu version failed', error);
       alert('小紅書版產生失敗，原文已完整保留，請稍後重試。');
@@ -896,7 +769,6 @@ const App = () => {
     setIsTranslating(lang);
     setIsRewriting(true);
     setHookOptions([]);
-    setCheckResults(null);
     try {
       const newText = await withTimeout(translateListingText(generatedText, lang), 60_000, '翻譯逾時');
       setTranslatedVersions(prev => ({ ...prev, [lang]: newText }));
@@ -953,27 +825,6 @@ const App = () => {
     lines[titleIndex] = cleanHook;
     pushToHistory(lines.join('\n'), false);
     setHookOptions([]);
-  };
-
-  // 檢查畫面上正在看的那一版：分頁決定平台規則，日文／英文版跳過中文寫作規則。
-  const handlePrePublishCheck = () => {
-    const label = { ZH: targetPlatforms.includes('FB') ? 'FB 版' : '主文', THREADS: 'Threads 版', IG: 'IG 版', XHS: '小紅書版', JA: '日文版', EN: '英文版' }[activeLanguage];
-    setCheckTarget(activeLanguage === 'XHS' ? `${label}（${xhsScript === 'SC' ? '簡體' : '繁體'}）` : label);
-    if (activeLanguage === 'XHS' && xhsVersion) {
-      setCheckResults(runXiaohongshuCheck(xhsVersion, propertyData.address));
-      return;
-    }
-    setCheckResults(runPrePublishCheck({
-      text: versionText(activeLanguage),
-      platform: activeLanguage === 'ZH' ? 'FB' : activeLanguage === 'THREADS' || activeLanguage === 'IG' ? activeLanguage : null,
-      isChinese: activeLanguage !== 'JA' && activeLanguage !== 'EN',
-      isPost: appMode === 'POST',
-      data: propertyData,
-      mode,
-      style: copyStyle,
-      templateEmoji,
-      postSource: `${postTopic}\n${postMaterials}`,
-    }));
   };
 
   const copyToClipboard = () => {
@@ -1074,27 +925,38 @@ const App = () => {
   // 每個分頁的字數狀態：給分頁上的圓點與底部尺規共用
   const platformOf = (lang: LanguageVersion): PlatformId | null =>
     lang === 'ZH' ? 'FB' : lang === 'THREADS' || lang === 'IG' || lang === 'XHS' ? lang : null;
+  // 每個分頁的字數狀態：給分頁上的圓點與底部字數共用；over 是超過上限的說明，沒超過就是空字串。
   const measure = (lang: LanguageVersion) => {
     const text = versionText(lang);
     const platform = platformOf(lang);
-    if (!platform || !text) return { used: countChars(text), max: null as number | null, label: '', level: 'ok' as 'ok' | 'wn' | 'er', note: '' };
+    if (!platform || !text) return { used: countChars(text), max: null as number | null, label: '', level: 'ok' as 'ok' | 'wn' | 'er', note: '', over: '' };
     const rule = getPlatform(platform);
     if (platform === 'XHS') {
       const { title, body } = splitXiaohongshuText(text);
+      const titleLength = countChars(title);
       const used = countChars(body);
-      const over = countChars(title) > 20 || used > 1000;
-      return { used, max: 1000, label: `標題 ${countChars(title)}／20・正文`, level: over ? 'er' as const : 'ok' as const, note: rule.note };
+      const over = [titleLength > 20 ? `標題超過 ${titleLength - 20} 字` : '', used > 1000 ? `正文超過 ${used - 1000} 字` : ''].filter(Boolean).join('，');
+      return { used, max: 1000, label: `標題 ${titleLength}／20・正文`, level: over ? 'er' as const : 'ok' as const, note: rule.note, over };
     }
     if (platform === 'THREADS') {
       const posts = splitThread(text);
-      const used = Math.max(...posts.map(countChars));
-      return { used, max: 500, label: posts.length > 1 ? `最長一則（共 ${posts.length} 則）` : '', level: used > 500 ? 'er' as const : used > 450 ? 'wn' as const : 'ok' as const, note: rule.note };
+      const lengths = posts.map(countChars);
+      const used = Math.max(...lengths);
+      const over = lengths
+        .map((length, index) => (length > 500 ? `${posts.length > 1 ? `第 ${index + 1} 則` : ''}超過 ${length - 500} 字` : ''))
+        .filter(Boolean)
+        .join('，');
+      return { used, max: 500, label: posts.length > 1 ? `最長一則（共 ${posts.length} 則）` : '', level: over ? 'er' as const : used > 450 ? 'wn' as const : 'ok' as const, note: rule.note, over };
     }
     const used = countChars(text);
     const hashtagCount = (text.match(/#[^\s#]+/g) || []).length;
-    const level = rule.max && used > rule.max ? 'er' as const : platform === 'IG' && hashtagCount > 30 ? 'wn' as const : 'ok' as const;
-    return { used, max: rule.max, label: '', level, note: rule.note };
+    const over = [
+      rule.max && used > rule.max ? `超過 ${(used - rule.max).toLocaleString()} 字` : '',
+      platform === 'IG' && hashtagCount > 30 ? `hashtag 多了 ${hashtagCount - 30} 個` : '',
+    ].filter(Boolean).join('，');
+    return { used, max: rule.max, label: '', level: over ? 'er' as const : 'ok' as const, note: rule.note, over };
   };
+  const alerts = collectAlerts({ text: activeText, lang: activeLanguage, isPost, data: propertyData, mode, xhs: xhsVersion });
 
   const SELECTION_ACTIONS: [string, string][] = [
     ['改寫', '換個說法重寫這段，意思與事實不變，讀起來更自然'],
@@ -1382,7 +1244,7 @@ const App = () => {
                   const m = measure(lang);
                   const pending = lang === 'XHS' && !xhsVersion;
                   return (
-                    <button key={lang} role="tab" className="tab" aria-selected={activeLanguage === lang} onClick={() => { setCheckResults(null); if (pending) { if (!isAdaptingPlatforms) handleGenerateXiaohongshu(); } else setActiveLanguage(lang); }}>
+                    <button key={lang} role="tab" className="tab" aria-selected={activeLanguage === lang} onClick={() => { if (pending) { if (!isAdaptingPlatforms) handleGenerateXiaohongshu(); } else setActiveLanguage(lang); }}>
                       {label}
                       {pending ? (isAdaptingPlatforms || isGeneratingXhs ? <Loader2 className="w-3 h-3 animate-spin" /> : <span className="text-[11px] text-[var(--g)]">產生</span>) : <span className={`ld-dot ${m.level}`} />}
                     </button>
@@ -1392,7 +1254,7 @@ const App = () => {
                 {activeLanguage === 'XHS' && xhsVersion && (
                   <div className="ld-script" role="group" aria-label="字形">
                     {([['SC', '簡體'], ['TC', '繁體']] as const).map(([script, label]) => (
-                      <button key={script} aria-pressed={xhsScript === script} onClick={() => { setXhsScript(script); setCheckResults(null); }}>{label}</button>
+                      <button key={script} aria-pressed={xhsScript === script} onClick={() => setXhsScript(script)}>{label}</button>
                     ))}
                   </div>
                 )}
@@ -1445,6 +1307,11 @@ const App = () => {
                   <div className="ld-sheet">
                     <span className="ld-tag">{versionTabs.find(([lang]) => lang === activeLanguage)?.[1] || '主文'}{activeLanguage === 'XHS' ? '・第一行貼到標題欄' : ''}</span>
                     {isRewriting && <div className="absolute inset-0 bg-white/70 flex items-center justify-center z-10"><Loader2 className="w-6 h-6 animate-spin text-[var(--g)]" /></div>}
+                    {alerts.length > 0 && (
+                      <div className="ld-alert mb-3" role="alert">
+                        {alerts.map(alert => <p key={alert}>{alert}</p>)}
+                      </div>
+                    )}
                     {activeGenerating && <p className="ld-notice mb-3 flex items-center gap-2"><Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> 正在用最新資料重寫這個版本，完成後自動換上；舊版本可以按復原找回。</p>}
                     <textarea
                       ref={editorRef}
@@ -1469,10 +1336,9 @@ const App = () => {
                       return (
                         <div className="ld-foot">
                           {m.max ? <div className="ld-ruler" aria-hidden="true"><i className={m.level === 'ok' ? '' : m.level} style={{ width: `${ratio * 100}%` }} /></div> : <div className="flex-1" />}
-                          <span className="n">{m.label} {m.used.toLocaleString()}{m.max ? ` / ${m.max.toLocaleString()}` : ''} 字</span>
+                          <span className={`n ${m.over ? 'text-[var(--err)]' : ''}`}>{m.label} {m.used.toLocaleString()}{m.max ? ` / ${m.max.toLocaleString()}` : ''} 字</span>
                           <button className="ld-btn" onClick={() => insertCompanyInfo()} disabled={isRewriting || !companyInfo.trim()} title="插在文末、hashtag 之前；也可以在文案裡按右鍵插在任意位置">插入商號</button>
-                          <button className="ld-btn" onClick={handlePrePublishCheck} disabled={isRewriting}><CheckCircle2 className="w-3.5 h-3.5" /> 發文前檢查</button>
-                          {m.note && <p className={`note ${m.level !== 'ok' ? 'wn' : ''}`}>{m.note}</p>}
+                          {m.over ? <p className="note er">已超過上限：{m.over}。{m.note}</p> : m.note && <p className="note">{m.note}</p>}
                           <p className="note flex flex-wrap items-center gap-2">
                             其他版本
                             <button className="ld-chip" onClick={() => handleTranslate('JA')} disabled={isRewriting}>{isTranslating === 'JA' ? '翻譯中⋯' : translatedVersions.JA ? '更新日文' : '日文'}</button>
@@ -1493,18 +1359,6 @@ const App = () => {
                     </div>
                   )}
 
-                  {checkResults && (
-                    <div className="ld-card">
-                      <h4>發文前檢查・{checkTarget} <button onClick={() => setCheckResults(null)} className="text-[12px] text-[var(--ink-mute)]">關閉</button></h4>
-                      <div className="flex flex-col gap-1.5">
-                        {checkResults.map((issue, i) => (
-                          <p key={i} className="flex items-start gap-2 text-[13px] text-[var(--ink-soft)]">
-                            <span className={`ld-dot mt-2 ${issue.level === 'pass' ? 'ok' : issue.level === 'warn' ? 'wn' : 'er'}`} />{issue.message}
-                          </p>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                 </>
               ) : activeGenerating ? (
                 <div className="ld-empty"><Loader2 className="w-6 h-6 animate-spin mx-auto mb-3 text-[var(--g)]" /><h2>生成中</h2><p>{generateCount > 1 && !isPost ? `正在寫 ${generateCount} 個版本` : '大約需要 10–20 秒，可以先切到其他風格看'}</p></div>

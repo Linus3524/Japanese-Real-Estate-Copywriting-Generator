@@ -329,3 +329,6 @@ body {
   .ld-popover { left: 10px; right: 10px; width: auto; }
   .ld-sugg { width: calc(100vw - 20px); }
 }
+.ld-alert { background: #FFF4EF; border: 1px solid #F3C4B3; color: var(--err); padding: 8px 12px; font-size: 13px; line-height: 1.6; border-radius: 2px; }
+.ld-alert p + p { margin-top: 2px; }
+.ld-foot .note.er { color: var(--err); }

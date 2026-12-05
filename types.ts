@@ -9,6 +9,7 @@ export enum CopyStyle {
   EDITORIAL = 'EDITORIAL', // 編輯雜誌風（看圖描述、敘事段落）
   SHORT = 'SHORT',         // 限動短版（IG/Threads 精簡）
   MINIMAL = 'MINIMAL',     // 簡約文青型（無 emoji、｜Hook、──────────── 分隔線）
+  TEMPLATE = 'TEMPLATE',   // 黑白版型（15 種單色符號排版，見 services/copyTemplates.ts）
 }
 
 export interface PropertyData {
@@ -43,6 +44,7 @@ export interface SavedListing {
   title: string;
   text: string;
   mode: ListingMode;
+  kind?: 'LISTING' | 'POST'; // 舊資料沒有這個欄位，一律視為物件文案
 }
 
 export interface HashtagSet {

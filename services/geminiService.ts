@@ -1,6 +1,9 @@
 
 import { GoogleGenAI, Type } from "@google/genai";
 import { ListingMode, CopyStyle, PropertyData, TerminologyItem, HashtagSet, SuitableAudience } from "../types";
+import { buildWritingRules, extractArea, applyTaiwanTerms } from "./copyRules";
+import { getTemplate, buildTemplateFooter, TEMPLATE_PLACEHOLDER_GUIDE } from "./copyTemplates";
+import { findXiaohongshuProhibitedWords } from "./rules/prohibitedWords";
 
 const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 
@@ -15,6 +18,20 @@ TRANSPORTATION EXTRACTION:
 - Format: "{Line1}「{Station1}」站、{Line2}「{Station2}」站".
 `;
 };
+
+export type Tone = 'PRO' | 'FRIENDLY' | 'LITERARY';
+
+export const TONE_LABELS: Record<Tone, string> = { PRO: '專業', FRIENDLY: '親切', LITERARY: '文青' };
+
+// 風格決定版面結構，語氣只決定口吻，兩者可以自由搭配。
+const TONE_GUIDE: Record<Tone, string> = {
+  PRO: '語氣：專業。像正式的物件介紹，用詞精準、偏書面，重點放在條件與數字，不用驚嘆號、不用口語語助詞。',
+  FRIENDLY: '語氣：親切。像本人在 Threads 跟朋友說話，句子短、直接，用「你」，可以有一點個人看法，但不誇張、不推銷。',
+  LITERARY: '語氣：文青。像日本生活誌，不推銷、不用驚嘆號，用一點生活畫面帶出物件，畫面必須來自資料或照片，不憑空想像。',
+};
+
+// 隱私：完整地址只留在本機，送進提示詞前縮成區名（例如 板橋区坂下3-23-8 → 板橋区）。
+const toPromptData = (data: PropertyData): PropertyData => ({ ...data, address: extractArea(data.address) });
 
 const applySuitableAudienceBlock = (text: string, audiences: SuitableAudience[]): string => {
   const withoutExistingBlock = text
@@ -62,6 +79,7 @@ const extractProtectedFooter = (text: string): string => {
     /\n(?=在日台灣人仲介為您服務)/,
     /\n(?=台灣人Linus\s*最懂)/,
     /\n(?=📲\s*Line\s*[:：])/,
+    /\n(?=──────────\n(?:在日)?台灣人仲介 Linus)/,
   ];
   for (const marker of markers) {
     const match = marker.exec(text);
@@ -122,7 +140,7 @@ const SALE_TEMPLATE = `
 {Features_List}
 -
 ————————𝕀𝕟𝕗𝕠————————
-〖所在地〗{Address}
+〖地區〗{Area}
 〖售價〗{Price}
 〖面積〗專有 {Size} ㎡ / 陽台 {Balcony_Size} ㎡
 〖間取〗{Layout}
@@ -196,7 +214,7 @@ const EDITORIAL_SALE_TEMPLATE = `
 
 ━━━━━━━━━━━━━━
 
-📍 {Address}
+📍 {Area}
 
 💰 售價｜{Price}
 🏠 {Layout}｜專有 {Size}㎡
@@ -276,7 +294,7 @@ const MINIMAL_SALE_TEMPLATE = `
 
 {Year_Month}築｜{Structure}
 專有面積 {Size}㎡｜陽台 {Balcony_Size}㎡
-{Address}
+{Area}
 
 自住・貸款諮詢・購屋資料準備・價格協商可相談
 `;
@@ -328,17 +346,23 @@ export const generateListingText = async (
   style: CopyStyle = CopyStyle.CLASSIC,
   files: { mimeType: string; data: string }[] = [],
   variationHint: string = "",
-  suitableAudiences: SuitableAudience[] = []
+  suitableAudiences: SuitableAudience[] = [],
+  templateId: string = "",
+  templateEmoji: boolean = true,
+  tone: Tone = 'FRIENDLY'
 ): Promise<string> => {
   const modelName = "gemini-2.5-flash";
   const terminologyGuide = buildTerminologyGuide(terminology);
 
   const rentalHashtags = hashtags.rental;
-  const saleHashtags = `${hashtags.sale} #${data.station}房產`;
+  // 有多個車站時 data.station 以逗號分隔，hashtag 只用第一個（最近的）車站。
+  const nearestStation = data.station.split(/[,，、]/)[0].trim();
+  const saleHashtags = nearestStation ? `${hashtags.sale} #${nearestStation}房產` : hashtags.sale;
 
   const useEditorial = style === CopyStyle.EDITORIAL;
   const useShort = style === CopyStyle.SHORT;
   const useMinimal = style === CopyStyle.MINIMAL;
+  const useTemplate = style === CopyStyle.TEMPLATE;
   const hasImages = files.length > 0;
 
   const visionNote = hasImages
@@ -347,7 +371,39 @@ export const generateListingText = async (
 
   let prompt: string;
 
-  if (useMinimal) {
+  if (useTemplate) {
+    const template = getTemplate(templateId);
+    const isRental = mode === ListingMode.RENTAL;
+    prompt = `
+    You are Linus, a Taiwanese real estate agent in Tokyo, writing the BODY of a ${isRental ? 'rental' : 'sale'} social post in Traditional Chinese (Taiwan).
+
+    ${visionNote}
+
+    Data: ${JSON.stringify(toPromptData(data))}
+    AREA: ${extractArea(data.address) || '（資料沒有地區，依最近車站判斷所在的區；判斷不出來就刪掉含 {AREA} 的整行）'}
+
+    請完全照下方「${template.name}」版型排版：保留每一個符號、空白行與換行位置，只把 {…} 佔位符換成內容。
+    資料沒有的欄位，整行刪掉，不要留下空白標籤或佔位符。
+    輸出的行數不能比版型多：版型最後一行就是本文最後一行，不在版型前後或中間新增任何段落、補充說明或結語。
+    不誇大尺寸與條件（例如 25㎡ 不寫「大空間」）。
+    ${templateEmoji
+      ? '以版型裡的黑白符號為主，可在 2–3 個重點位置搭配 emoji（例如標題開頭、地點、費用），全篇最多 3 個，不要每行都加，也不要取代版型符號。'
+      : '只能使用版型裡已有的黑白符號，不加任何彩色 emoji。'}
+    不加 hashtag、不加聯絡方式（文末的固定資訊會由系統另外加上）。
+    交通：data.line / data.station / data.walkTime 以逗號分隔、順序對應，{STATION}／{MIN} 用徒步時間最短的那一站。
+    金額若是純數字，加千分位並補上「円」；資料已有單位就照抄。
+
+    佔位符說明：
+    ${TEMPLATE_PLACEHOLDER_GUIDE}
+
+    只輸出完成的貼文本文，不要解釋、不要 markdown、不要第二個版本。
+
+    ${terminologyGuide}
+
+    版型：
+${template.skeleton}
+    `;
+  } else if (useMinimal) {
     const minimalVisionNote = hasImages
       ? `PROPERTY PHOTOS ARE ATTACHED. You may reference only what is clearly and objectively visible (格局開放感、翻新狀態、廚房或衛浴設備、收納、陽台)。禁止推測安靜程度、治安、景觀、採光好壞或步行感受。`
       : `No photos attached. Write only from the data and never fabricate interior, lighting or atmosphere details.`;
@@ -363,7 +419,7 @@ export const generateListingText = async (
 
     ${minimalVisionNote}
 
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
 
     版型與資訊節奏固定，但每一篇的文字內容、第一句、區域描寫與物件介紹都必須依這間物件重新撰寫。
     禁止只是替換站名、格局、設備後重複同一套文案。
@@ -402,7 +458,7 @@ export const generateListingText = async (
 
     ${visionNote}
 
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
 
     This is the magazine "editorial" voice but CONDENSED for Threads — text-forward, tasteful, calm. Think of a short magazine caption, NOT a punchy ad with an emoji on every line. Target length: about 10–16 lines total.
 
@@ -430,7 +486,7 @@ export const generateListingText = async (
 
     ${visionNote}
 
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
 
     Fill the template below EXACTLY — keep every ░, ━ divider, emoji and the contact block unchanged.
 
@@ -464,7 +520,7 @@ export const generateListingText = async (
 
     ${visionNote}
 
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
 
     Fill the template below while keeping its restrained magazine rhythm. Omit a field's entire line when its source value is empty; never print empty labels or placeholders.
 
@@ -491,7 +547,7 @@ export const generateListingText = async (
 
     ${hasImages ? visionNote + '\n    Use what you see in the photos to enrich the 房屋亮點 / features with REAL observed details. Do not invent.' : ''}
 
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
 
     Instructions:
     1. Use Taiwanese real estate terms from the terminology guide below.
@@ -526,12 +582,14 @@ export const generateListingText = async (
   `;
   }
 
+  prompt += `\n\n${buildWritingRules()}\n${TONE_GUIDE[tone]}`;
+
   if (variationHint) {
     prompt += `\n\n    VARIATION DIRECTION (make this version distinct from other versions): ${variationHint}\n    Keep all the same facts and required structure, but vary the wording, hook angle and emphasis accordingly.`;
   }
 
   // 簡約文青型不使用 emoji 版的「📌 適合族群」區塊，族群資訊已寫進最後一行的可相談條件。
-  if (!useMinimal) {
+  if (!useMinimal && !useTemplate) {
     prompt += suitableAudiences.length > 0
       ? `\n\nSUITABLE AUDIENCE (user-confirmed): Include exactly these selected groups and no others: ${suitableAudiences.join('、')}. Use this exact two-line block once: \n📌 適合族群\n${suitableAudiences.map(audience => `⭕ ${audience}`).join(' ')}`
       : `\n\nDo not create a 「📌 適合族群」 section and do not guess whether the property accepts overseas screening, students or working-holiday applicants.`;
@@ -548,6 +606,14 @@ export const generateListingText = async (
     });
     if (!response.text) throw new Error('Empty generation response');
     if (useMinimal) return response.text.trim();
+    if (useTemplate) {
+      const footer = buildTemplateFooter({
+        isRental: mode === ListingMode.RENTAL,
+        audiences: suitableAudiences,
+        hashtags: mode === ListingMode.RENTAL ? rentalHashtags : saleHashtags,
+      });
+      return `${response.text.trim()}\n\n${footer}`;
+    }
     return finalizeSuitableAudience(response.text, suitableAudiences);
   } catch (error) {
     console.error(error);
@@ -576,6 +642,8 @@ export const rewriteListingText = async (
     LOCKED CONTENT: personal/agent introduction, Line and WeChat contacts, Facebook message reminder and the complete hashtag block must remain verbatim. Never shorten, translate, reorder or rewrite those blocks.
     Preserve every price, station, walking time, layout, area, floor and date exactly. Never invent equipment or property facts.
     STRICTLY NO markdown formatting. Never use *, **, __, #(except hashtags), or any markdown symbols. Plain text and emojis only.
+
+    ${buildWritingRules()}
   `;
   const contents = hasImages
     ? { parts: [...files.map(f => ({ inlineData: f })), { text: prompt }] }
@@ -649,6 +717,202 @@ export const translateListingText = async (
   }
 };
 
+// 只改寫使用者選取的那一段：整篇當上下文送出，AI 只回傳要取代選取範圍的文字。
+export const rewriteSelection = async (
+  fullText: string,
+  selection: string,
+  instruction: string
+): Promise<string> => {
+  const prompt = `
+    下面是一篇社群貼文的全文，以及使用者選取的一段文字。只改寫選取的那一段。
+    指示：${instruction}
+
+    規則：
+    - 只輸出改寫後、要直接取代選取範圍的文字。不要輸出全文、不要加引號、不要解釋。
+    - 保留選取範圍裡所有的數字、金額、車站名、分鐘數與專有名詞，一個都不能改。
+    - 維持選取文字原本的語言與字形（繁體就輸出繁體，簡體就輸出簡體），並與前後文自然銜接。
+    - 選取範圍原本有換行就保留換行結構；不要加 markdown 符號。
+
+    ${buildWritingRules()}
+
+    全文：
+    <<<${fullText}>>>
+
+    選取：
+    <<<${selection}>>>
+  `;
+  const response = await ai.models.generateContent({ model: "gemini-2.5-flash", contents: prompt });
+  const text = (response.text || '').trim().replace(/^<<<|>>>$/g, '').trim();
+  // 空字串是合理結果：「刪除廢話」時整段都是套話，就建議整段刪掉。
+  return text;
+};
+
+export type PostKind = 'DAILY' | 'KNOWLEDGE' | 'MARKET' | 'STORY' | 'EVENT';
+export type PostFormat = 'SINGLE' | 'THREAD' | 'LIST' | 'QA';
+
+export const POST_KIND_LABELS: Record<PostKind, string> = { DAILY: '日常', KNOWLEDGE: '知識分享', MARKET: '市場觀察', STORY: '客戶故事', EVENT: '活動宣傳' };
+export const POST_FORMAT_LABELS: Record<PostFormat, string> = { SINGLE: '單篇', THREAD: '串文', LIST: '清單', QA: '問答' };
+
+const POST_FORMAT_GUIDE: Record<PostFormat, string> = {
+  SINGLE: '單篇：一則貼文，450 字以內，短段落。',
+  THREAD: '串文：3 到 5 則，每則 450 字以內，則與則之間用單獨一行「———」分隔，每則第一行標示「1/N」。第一則要能單獨吸引人點開。',
+  LIST: '清單：第一行一句重點，接著 3 到 7 點，每點用「▸」開頭、一兩句講完，最後一句收尾。',
+  QA: '問答：第一行一句重點，接著 3 到 5 組問答，問題用「Q：」、回答用「A：」開頭，回答要具體。',
+};
+
+const POST_KIND_GUIDE: Record<PostKind, string> = {
+  DAILY: '類型：日常。在日本生活或工作的小觀察，自然、有畫面。',
+  KNOWLEDGE: '類型：知識分享。把一個租屋或買房的實務知識講清楚，給具體做法。',
+  MARKET: '類型：市場觀察。講房市或區域變化，數字只能用使用者提供的素材，沒有就不要寫數字。',
+  STORY: '類型：客戶故事。用實際案例說明，不寫客戶真名與可辨識的個資。',
+  EVENT: '類型：活動宣傳。講清楚時間、地點、對象與報名方式，資訊以素材為準。',
+};
+
+interface SocialPostInput {
+  topic: string;
+  kind: PostKind;
+  format: PostFormat;
+  tone: Tone;
+  materials: string;
+  samples: string;
+  files: { mimeType: string; data: string }[];
+}
+
+// 一般貼文：不需要物件資料，用「想說什麼」加素材寫成 Threads／FB 貼文。
+export const generateSocialPost = async ({ topic, kind, format, tone, materials, samples, files }: SocialPostInput): Promise<string> => {
+  const prompt = `
+    你是 Linus，在東京做房地產的台灣人，要寫一篇自己的社群貼文（Threads／FB），台灣繁體中文。
+
+    這篇想說什麼：
+    ${topic}
+
+    ${materials.trim() ? `素材（事實只能來自這裡）：\n${materials}` : '沒有額外素材：只寫一般性的經驗與觀察。不得出現任何具體數字、倍數、比例、金額或案例細節，也不寫「希望對你有幫助」這類結尾。'}
+    ${files.length ? '附上的照片只能描述實際看得到的內容。' : ''}
+
+    ${POST_KIND_GUIDE[kind]}
+    ${POST_FORMAT_GUIDE[format]}
+    ${TONE_GUIDE[tone]}
+    ${samples.trim() ? `參考我以前的貼文口吻（句子長短、用詞、語助詞、開頭與結尾習慣），只學口吻，不抄內容：\n<<<\n${samples.slice(0, 4000)}\n>>>` : ''}
+
+    其他規則：
+    - 第一句就要有具體內容，不用時代大帽子開場。
+    - 不加聯絡方式；hashtag 最多 3 個放在最後，沒有合適的就不加。
+    - 不用 markdown 符號；emoji 最多 2 個。
+
+    ${buildWritingRules()}
+
+    只輸出貼文本文。
+  `;
+  const contents = files.length ? { parts: [...files.map(f => ({ inlineData: f })), { text: prompt }] } : prompt;
+  const response = await ai.models.generateContent({ model: "gemini-2.5-flash", contents });
+  if (!response.text) throw new Error('Empty social post');
+  return response.text.trim();
+};
+
+export interface XiaohongshuVersion {
+  sc: string; // 簡體：小紅書主要讀者用，違禁詞也以簡體比對
+  tc: string; // 繁體：給台灣、港澳讀者
+  removedContactLines: number;
+}
+
+// 小紅書禁止站外導流：聯絡方式、其他平台名稱、私訊引導一律不留。AI 偶爾會漏刪，這裡再用規則兜底。
+const XHS_CONTACT_LINE = /line\s*[:：]|wechat|微信|vx|facebook|臉書|脸书|threads|instagram|\bIG\b|私訊|私信|加我|聯絡我|联系我|留言提醒/i;
+
+const stripContactLines = (text: string): { text: string; removed: number } => {
+  const lines = text.split('\n');
+  const kept = lines.filter(line => !XHS_CONTACT_LINE.test(line));
+  return { text: kept.join('\n').replace(/\n{3,}/g, '\n\n').trim(), removed: lines.length - kept.length };
+};
+
+const XHS_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title_sc: { type: Type.STRING },
+    body_sc: { type: Type.ARRAY, items: { type: Type.STRING } },
+    topics_sc: { type: Type.ARRAY, items: { type: Type.STRING } },
+    title_tc: { type: Type.STRING },
+    body_tc: { type: Type.ARRAY, items: { type: Type.STRING } },
+    topics_tc: { type: Type.ARRAY, items: { type: Type.STRING } },
+  },
+  required: ['title_sc', 'body_sc', 'topics_sc', 'title_tc', 'body_tc', 'topics_tc'],
+};
+
+// 把目前的繁體文案改寫成小紅書筆記：一次產出簡體與繁體，切換時不用再呼叫 AI。
+export const generateXiaohongshuVersion = async (
+  currentText: string,
+  data: PropertyData,
+  mode: ListingMode | 'POST'
+): Promise<XiaohongshuVersion> => {
+  const modelName = "gemini-2.5-flash";
+  const prompt = `
+    把下面這篇${mode === 'POST' ? '日本生活／房產相關' : mode === ListingMode.RENTAL ? '日本租屋' : '日本買房'}貼文，改寫成一則小紅書筆記，同時輸出簡體與繁體兩個版本，內容完全相同、只差字形。
+
+    規則：
+    1. 標題：18 字以內（含標點、數字與英文字母，小紅書上限 20 字），用這間物件最有辨識度的事實開場，不用驚嘆號，不用「最」「第一」「唯一」「100%」這類極限用語。
+    2. 正文：1000 字以內，分短段落，資訊清楚好掃讀。可保留原文的符號排版，彩色 emoji 最多 3 個。
+       body_sc／body_tc 以陣列輸出，一個元素就是一行；段落之間放一個空字串 "" 當空行。
+    3. 禁止站外導流：不寫 Line、WeChat、微信、任何帳號 ID、電話、Email、網址，也不提 Facebook、Threads、Instagram 等其他平台；不寫「私信」「加我」「聯絡我」。結尾可寫「有問題歡迎在評論區問我」。
+    4. 不寫「海外審查 OK」這類承諾式資格保證；如原文有適合族群，改寫成「可以相談」的中性說法。
+    5. 隱私：不寫物件名稱、大樓名稱、完整地址；地點只寫到區和最近車站。
+    6. 事實：價格、面積、車站、分鐘數、設備完全依原文，不新增原文沒有的事實；只寫優點，不寫缺點與限制條件。不從設備推論感受或狀態（雙層窗不等於安靜、朝南不等於採光非常好、翻新不等於「可以直接入住」），只寫設備本身。不寫「高性價比」「CP 值高」「很划算」這類主觀評價，也不自行計算原文沒有的數字（例如把管理費加總成每月合計）。
+    7. 不寫 AI 套話（值得一提、眾所周知、總的來說、理想生活、交通便利、生活機能完善、不僅⋯更⋯等）。
+    8. 話題標籤：3 到 8 個，例如 #东京租房 #日本买房，不放進正文，另外列在 topics。
+    9. 簡體版用中國大陸常用寫法（例如 地铁、租房、中介、物业、首付、通勤）；繁體版用台灣用語（例如 房仲、頭期款、管理公司）。日本地名在簡體版轉成簡體字形（板桥区），繁體版照日文原文（板橋区）。
+
+    小紅書語氣：
+    - 像在東京做房產的台灣人在分享${mode === 'POST' ? '經驗或觀察' : '一套剛看過的房子'}：第一人稱、口語、句子短，第一句就帶出車站分鐘數、價格或翻新這類具體數字。例：「最近带看了一套蓮根的翻新房，走到地铁站 11 分钟」。
+    - 正文是乾貨筆記：短段落，關鍵資訊用小標題或符號分組（例如【位置】【费用】，或 ▪︎ 開頭），讓人滑手機也能一眼看懂。
+    - 結尾用一句評論區互動收尾，例如「${mode === ListingMode.RENTAL ? '你们找房最在意通勤还是房租？评论区聊聊' : '你们看房最在意地段还是总价？评论区聊聊'}」。
+    - 不用小紅書爛梗與行銷腔：家人们、姐妹们、宝子们、绝绝子、yyds、谁懂啊、狠狠爱住了、闭眼冲、宝藏房源、天花板。
+    - 誠實身份：不假裝自己住過或親身體驗，不寫「我自己住过」「亲测」。
+
+    原文：
+    ${currentText}
+
+    ${mode === 'POST' ? '' : `物件資料（只用來核對事實）：${JSON.stringify(toPromptData(data))}`}
+  `;
+  const response = await ai.models.generateContent({
+    model: modelName,
+    contents: prompt,
+    config: { responseMimeType: "application/json", responseSchema: XHS_SCHEMA },
+  });
+  if (!response.text) throw new Error('Empty Xiaohongshu response');
+  let result = JSON.parse(response.text);
+
+  // 本地規則先檢查：標題超過 20 字或命中違禁詞時，請 AI 只針對這些問題再修一次；沒問題就不多花一次呼叫。
+  const problems: string[] = [];
+  for (const key of ['title_sc', 'title_tc'] as const) {
+    const length = [...String(result[key]).trim()].length;
+    if (length > 20) problems.push(`${key} 有 ${length} 字（含標點、數字與英文字母），縮短到 18 字以內`);
+  }
+  const hits = findXiaohongshuProhibitedWords(`${result.title_sc}\n${result.body_sc.join('\n')}\n${result.topics_sc.join(' ')}`);
+  if (hits.length) problems.push(`簡體版命中違禁或風險詞：${hits.map(hit => hit.word).join('、')}；簡繁兩版都改成不含這些詞的說法`);
+  if (problems.length) {
+    const revision = await ai.models.generateContent({
+      model: modelName,
+      contents: `
+        修改下面這則小紅書筆記（JSON），只修正列出的問題，其餘內容、事實與語氣保持不變，簡繁兩版同步修改。
+        正文陣列的行數與空行位置保持不變：
+        ${problems.map((problem, index) => `${index + 1}. ${problem}`).join('\n        ')}
+
+        ${JSON.stringify(result)}
+      `,
+      config: { responseMimeType: "application/json", responseSchema: XHS_SCHEMA },
+    });
+    if (revision.text) result = JSON.parse(revision.text);
+  }
+  const toTopics = (topics: string[]) => topics.map(topic => `#${topic.replace(/^#+/, '').replace(/\s/g, '')}`).join(' ');
+  const sc = stripContactLines(result.body_sc.join('\n'));
+  // 繁體版常沿用簡體版的大陸用語（戶型、物業⋯），用對照表統一換成台灣用語。
+  const tc = stripContactLines(applyTaiwanTerms(result.body_tc.join('\n')));
+  // 第一行是標題：發文時貼到小紅書的標題欄，其餘貼到正文。
+  return {
+    sc: `${result.title_sc.trim()}\n\n${sc.text}\n\n${toTopics(result.topics_sc)}`,
+    tc: `${applyTaiwanTerms(result.title_tc.trim())}\n\n${tc.text}\n\n${toTopics(result.topics_tc)}`,
+    removedContactLines: Math.max(sc.removed, tc.removed),
+  };
+};
+
 export const generateHooks = async (
   data: PropertyData,
   mode: ListingMode,
@@ -665,7 +929,10 @@ export const generateHooks = async (
     五個選項分別從不同角度切入：街區生活／地理位置／建築房屋特色／格局與生活尺度／翻新或通勤特色。
     禁止使用「最舒服」「最迷人」「最剛好」「離○○不遠」「○○與○○之間」「不是A而是B」「不只是A更是B」「生活機能」「鬧中取靜」等罐頭句型。
     語氣像熟悉東京生活的真人房仲，自然、簡潔、有畫面，不要文藝矯情。`
-    : '';
+    : style === CopyStyle.TEMPLATE
+      ? `
+    這是「黑白版型」貼文：標題只寫文字，12～24 個中文字，不可出現任何彩色 emoji、hashtag 或驚嘆號；版型符號由系統保留，不要自己加。`
+      : '';
   const prompt = `
     You are a Taiwanese real estate copywriter in Tokyo. Generate 5 DIFFERENT replacement titles for a Facebook ${mode} post in TRADITIONAL CHINESE (Taiwan style).
     Current first line: ${currentText.split('\n').find(line => line.trim()) || ''}
@@ -676,7 +943,7 @@ export const generateHooks = async (
     Never imply urgency, scarcity, investment return, safety, eligibility, a view, lighting or equipment unless that exact claim is present in the data or visibly confirmed in an attached photo.
     ${hasImages ? 'Property photos are attached — you may reference what you actually see for the design/atmosphere hook.' : ''}
     ${minimalHookRules}
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
     Output STRICTLY as a JSON array of 5 strings. No markdown symbols (no *, **, #) other than the emojis. No extra commentary.
   `;
   const contents = hasImages
@@ -709,7 +976,7 @@ export const suggestHashtags = async (
   const prompt = `
     Suggest 8 relevant TRADITIONAL CHINESE (Taiwan-style) hashtags for this ${mode} Tokyo real-estate Facebook post.
     Mix broad-reach tags (e.g. #東京租屋, #東京買房) with specific ones derived from the area/station, layout, price range and likely audience (留學生/打工度假/投資客/家庭客 etc.).
-    Data: ${JSON.stringify(data)}
+    Data: ${JSON.stringify(toPromptData(data))}
     Post: ${currentText}
     Output STRICTLY as a JSON array of 8 strings, each starting with # and containing no spaces.
   `;
